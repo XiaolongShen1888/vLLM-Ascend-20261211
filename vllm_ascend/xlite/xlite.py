@@ -164,6 +164,7 @@ class XliteModelBase(ABC):
 
         self.xlite_config = XModelConfig()
         self.xlite_model = XModel()
+        self._deq_replay: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._build_model_config()
         self._build_model()
         self.xlite_model.init(self.xlite_config, torch.distributed.get_rank())
@@ -290,6 +291,10 @@ class XliteModelBase(ABC):
         Masked-out layers hold the 1-D `_DUMMY_TENSOR` placeholder, so the leading entry is not
         necessarily a weight; the format check must skip those.
         """
+        logger.warning_once(
+            "xlite: probe_nz is deprecated and will be removed once the required xlite reaches "
+            "0.3.0; the backend auto-detects NZ weights since 0.2.0rc5."
+        )
         if not tensors:
             return False
         first_real = next((t for t in tensors if t.ndim >= 2), None)
@@ -314,25 +319,41 @@ class XliteModelBase(ABC):
             return True
         return all(torch.allclose(t, t.new_zeros(1)) for t in tensors)
 
-    @staticmethod
-    def _transform_deq_scale(deq_scale: torch.Tensor) -> torch.Tensor:
+    def _transform_deq_scale(
+        self,
+        deq_scale: torch.Tensor,
+        dst: torch.Tensor | None = None,
+        *,
+        register: bool = True,
+    ) -> torch.Tensor:
         """Repack a dequantization scale into the fixpipe hardware's expected format.
 
         Data is stored in ``uint64_t``: the upper 32 bits are 0 and the lower 32 bits hold an FP32 value whose lower 10
         bits are not involved in computation, making the effective data format TF32.
 
+        With ``dst`` omitted a fresh packed buffer is allocated and, unless ``register=False``, recorded for
+        :meth:`_xlite_eplb_refresh`; passing the recorded ``dst`` re-runs this exact repack in place.
+
         Args:
             deq_scale (torch.Tensor): The original dequantization scale tensor.
+            dst (torch.Tensor | None): Packed buffer to rewrite in place (EPLB replay).
 
         Returns:
             torch.Tensor: The repacked scale tensor for fixpipe computation.
         """
         if deq_scale.dtype == torch.int64:
             return deq_scale
-        deq_scale_fp32 = deq_scale.to(torch.float32)
-        scale = deq_scale_fp32.new_zeros(deq_scale.shape[0] * 2)
-        scale[0::2] = deq_scale_fp32[0::1]
-        return scale
+        if dst is None:
+            dst = deq_scale.new_zeros(deq_scale.shape[0] * 2, dtype=torch.float32)
+            if register:
+                self._deq_replay.append((deq_scale, dst))
+        dst[0::2] = deq_scale.to(torch.float32)
+        return dst
+
+    def _xlite_eplb_refresh(self) -> None:
+        """Replay every registered deq-scale pack after EPLB updated the source scales in place."""
+        for src, dst in self._deq_replay:
+            self._transform_deq_scale(src, dst)
 
     @property
     def hf_text_config(self) -> PretrainedConfig:
@@ -538,20 +559,78 @@ class StandardXliteModel(XliteModelBase):
         xlite_model.se_gate = get_layer_weights(layers, f"{mlp_prefix}.shared_expert_gate.weight")
         re_prefix = f"{mlp_prefix}.experts.routed_experts"
         re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
-        xlite_model.re_up_gate = get_layer_weights(layers, f"{re_prefix}.w13_weight", **re_kwargs)
-        xlite_model.re_down = get_layer_weights(layers, f"{re_prefix}.w2_weight", **re_kwargs)
+        # Under EPLB (and CANN mega-moe) the packed expert tensors are replaced by the per-expert
+        # `*_list` clones the rebalance loop migrates in place — fall back to them (no-op without).
+        # W4A8 scale-bias presence marks the int4 format; its list entries load as int8 (int4x2)
+        # and are re-viewed int32 zero-copy, so the binding stays live across rebalances.
+        expert_list = ("", "_list")
+        xlite_model.re_up_gate_scale_bias = get_layer_weights(
+            layers, *map(lambda s: f"{re_prefix}.w13_scale_bias{s}", expert_list), **re_kwargs
+        )
+        xlite_model.re_down_scale_bias = get_layer_weights(
+            layers, *map(lambda s: f"{re_prefix}.w2_scale_bias{s}", expert_list), **re_kwargs
+        )
+        is_int4_packed = bool(xlite_model.re_up_gate_scale_bias)
+        re_kwargs["post_processor"] = lambda w: w.view(torch.int32) if is_int4_packed and w.dtype == torch.int8 else w
+        xlite_model.re_up_gate = get_layer_weights(
+            layers, *map(lambda s: f"{re_prefix}.w13_weight{s}", expert_list), **re_kwargs
+        )
+        xlite_model.re_down = get_layer_weights(
+            layers, *map(lambda s: f"{re_prefix}.w2_weight{s}", expert_list), **re_kwargs
+        )
         xlite_config.experts_weight_nz = self.probe_nz(xlite_model.re_up_gate)
+        self._bind_eplb(layers, re_prefix)
+
+    def _bind_eplb(self, layers: Sequence[nn.Module], re_prefix: str) -> None:
+        """Bind the upstream EPLB state (MRV2, ``--enable-eplb``) zero-copy across rebalances.
+
+        Upstream updates these tensors in place, so zero-copy bindings stay live; the backend's
+        ``Model.init`` owns shape/dtype/coverage validation. Legacy V1 ``eplb_config`` is
+        unsupported (detected via the backend's num-redundant-without-table guard).
+        """
+        xlite_config, xlite_model = self.xlite_config, self.xlite_model
+        routed_layers = [routed for layer in layers if (routed := get_dotted_attr(layer, re_prefix)) is not None]
+        moe_config = next((get_dotted_attr(routed, "moe_config") for routed in routed_layers), None)
+        if moe_config is None:
+            return
+        xlite_config.num_redundant_experts = moe_config.num_experts - moe_config.num_logical_experts
+        states = [
+            state for routed in routed_layers if (state := get_dotted_attr(routed, "router.eplb_state")) is not None
+        ]
+        tables = [t for s in states if (t := s.expert_replica_routing_table) is not None]
+        loads = [v for s in states if (v := s.expert_load_view) is not None]
+        flag = next((s.should_record_tensor for s in states if s.should_record_tensor is not None), None)
+        if not tables and not loads:
+            return
+        if not all(
+            hasattr(xlite_model, attr) for attr in ("expert_replica_routing_table", "expert_load", "record_expert_load")
+        ):
+            raise ValueError("xlite: the linked xlite backend predates the EPLB binding contract")
+        if flag is not None:
+            # vLLM #37234: 0-dim bool scalar; int8 shares its byte storage, so re-view zero-copy.
+            if flag.dtype == torch.bool:
+                flag = flag.view(torch.int8)
+            flag = flag.reshape(1)
+        xlite_model.expert_replica_routing_table = tables
+        xlite_model.expert_load = loads
+        if flag is not None:
+            xlite_model.record_expert_load = flag
+        logger.info_once("xlite: EPLB active (%d redundant experts)", xlite_config.num_redundant_experts)
 
     def _bind_expert_scales(self, layers: Sequence[nn.Module]) -> None:
-        """W8A8 deq-scale tables for the routed experts (quantized adapters)."""
+        """Deq-scale tables for the routed experts (quantized adapters)."""
         re_prefix = f"{self._decoder_layer_mlp_module}.experts.routed_experts"
         re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
         xlite_model = self.xlite_model
-        xlite_model.re_up_gate_scale_bias = get_layer_weights(layers, f"{re_prefix}.w13_scale_bias", **re_kwargs)
-        xlite_model.re_down_scale_bias = get_layer_weights(layers, f"{re_prefix}.w2_scale_bias", **re_kwargs)
         re_kwargs["post_processor"] = self._transform_deq_scale
-        xlite_model.re_up_gate_scale = get_layer_weights(layers, f"{re_prefix}.w13_weight_scale", **re_kwargs)
-        xlite_model.re_down_scale = get_layer_weights(layers, f"{re_prefix}.w2_weight_scale", **re_kwargs)
+        xlite_model.re_up_gate_scale = get_layer_weights(
+            layers,
+            *map(lambda s: f"{re_prefix}.w13_weight_scale{s}", ("", "_fp32_list", "_list")),
+            **re_kwargs,
+        )
+        xlite_model.re_down_scale = get_layer_weights(
+            layers, *map(lambda s: f"{re_prefix}.w2_weight_scale{s}", ("", "_list")), **re_kwargs
+        )
 
     def _bind_quant_scales(self, layers: Sequence[nn.Module]) -> None:
         """Quant flags plus routed-expert deq-scale tables (quantized adapters)."""
@@ -612,8 +691,11 @@ class StandardXliteModel(XliteModelBase):
         return tensor
 
     def _slot_deq_transform(self, slot: _MatmulSlot, tensor: torch.Tensor) -> torch.Tensor:
-        """Slot row contract followed by the fixpipe repack, for deq_scale-like side tensors."""
-        return self._transform_deq_scale(self._slot_transform(slot, tensor))
+        """Slot row contract followed by the fixpipe repack, for deq_scale-like side tensors.
+
+        Dense slots never migrate under EPLB, so their packs are not registered for replay.
+        """
+        return self._transform_deq_scale(self._slot_transform(slot, tensor), register=False)
 
     def init_matmul_weights(
         self,
@@ -705,12 +787,11 @@ class StandardXliteModel(XliteModelBase):
         if not layers:
             model = self.npu_runner.model
             get_default_layers = getattr(model, "get_eagle3_default_aux_hidden_state_layers", None)
-            if get_default_layers is None:
+            if not callable(get_default_layers) or not (layers := get_default_layers()):
                 raise RuntimeError(
                     f"{type(model).__name__} provides no aux hidden-state layers; set "
                     "eagle_aux_hidden_state_layer_ids in the speculative config."
                 )
-            layers = get_default_layers()
         # sorted(set(...)): parity with the native `set_aux_hidden_state_layers`,
         # which feeds the drafter ascending, deduplicated layer ids.
         return sorted(set(layers))
