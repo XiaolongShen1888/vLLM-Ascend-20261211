@@ -222,10 +222,16 @@ python3 .github/workflows/scripts/select_tests.py --all-tests
 python3 .github/workflows/scripts/select_tests.py --curated a5
 ```
 
-## Testing Changes to `select_tests.py`
+## Testing Changes to the CI Workflow Scripts
+
+The scripts under `.github/workflows/scripts/` have pytest suites next to
+them (`test_*.py` in the same directory). They are not part of `tests/`, so
+the `cpu-ut` CI partition does not pick them up: `test_nightly_result_label.py`
+runs in the `pre-commit` job of `pr_test.yaml`, the other suites stay manual.
+Run one locally with (adjust the file names):
 
 ```bash
-PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/test_select_tests.py
-ruff check .github/workflows/scripts/select_tests.py .github/workflows/scripts/test_select_tests.py
+PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/test_nightly_result_label.py
+ruff check .github/workflows/scripts/nightly_result_label.py .github/workflows/scripts/test_nightly_result_label.py
 bash format.sh ci
 ```
