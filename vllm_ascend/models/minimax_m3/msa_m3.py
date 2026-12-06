@@ -15,7 +15,6 @@ from torch.nn.parameter import Parameter
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.distributed import divide, get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_tp_group
-from vllm.distributed.kv_transfer.kv_connector.utils import get_kv_connector_cache_layout
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
@@ -40,7 +39,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -310,14 +308,6 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
         return (0, 1, 2)
 
 
-class _HybridCPIndexerBackend(AscendMiniMaxM3IndexerBackend):
-    @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # Block-outermost packing keeps the small Index K page in the target
-        # table when the native planner also builds a sliding-window draft group.
-        return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
-
-
 class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
     def __init__(
         self,
@@ -334,15 +324,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.kv_cache_dtype = kv_cache_dtype
         self.prefix = prefix
         self.cache_config = cache_config
-        config = get_current_vllm_config()
-        self.backend = AscendMiniMaxM3IndexerBackend
-        if (
-            get_minimax_indexer_cp_size(config) > 1
-            and config.speculative_config is not None
-            and not config.scheduler_config.disable_hybrid_kv_cache_manager
-        ):
-            self.backend = _HybridCPIndexerBackend
-        compilation_config = config.compilation_config
+        compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -368,7 +350,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
     def forward(self) -> None: ...
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        return self.backend
+        return AscendMiniMaxM3IndexerBackend
 
 
 @dataclass
@@ -451,11 +433,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         )
         self.block_size = kv_cache_spec.block_size
         self.index_page_shards = get_minimax_indexer_cp_size(vllm_config)
-        self.uses_manager_block_table = self.index_page_shards > 1
         self._init_reorder_batch_threshold(
             1, supports_spec_as_decode=True, supports_dcp_with_varlen=self.index_page_shards > 1
         )
         if self.index_page_shards > 1:
+            self.block_table_is_kernel_granular = True
             self.index_page_rank = get_tensor_model_parallel_rank()
             self.block_size = _MSA_INDEX_BLOCK_SIZE
             self.pages_per_stripe = vllm_config.parallel_config.cp_kv_cache_interleave_size // self.block_size
@@ -948,15 +930,6 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "auto",
     ) -> tuple[int, ...]:
-        config = get_current_vllm_config_or_none()
-        if (
-            num_kv_heads > 1
-            and config is not None
-            and get_minimax_indexer_cp_size(config) > 1
-            and get_kv_connector_cache_layout(config) in ("HND", "LBHNC", "BLHNC")
-        ):
-            # Each head's page must be contiguous for partial-head transfers.
-            return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
     @staticmethod

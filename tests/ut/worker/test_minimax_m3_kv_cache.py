@@ -17,7 +17,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3IndexerCache
+from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
@@ -82,7 +82,9 @@ def _minimax_groups(config, tp):
     specs = {
         "main": FullAttentionSpec(block_size=128, **args),
         "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
-        "index": AscendSFAIndexerCacheSpec(block_size=128 * tp, indexer_cp_size=tp, max_tp_shards=tp, **args),
+        "main.index_cache": AscendSFAIndexerCacheSpec(
+            block_size=128 * tp, indexer_cp_size=tp, max_tp_shards=tp, **args
+        ),
     }
     if not vllm_version_is("0.34.0"):
         draft = specs["draft"]
@@ -124,14 +126,14 @@ def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
     config = _config(tp, 131073)
     groups = _minimax_groups(config, tp)
     (group,) = groups
-    assert set(group.layer_names) == {"main", "draft", "index"}
+    assert set(group.layer_names) == {"main", "draft", "main.index_cache"}
     index_page_bytes = 128 * 128 * torch.bfloat16.itemsize
     layouts = get_group_layer_layouts(group)
     assert all(s.block_size == 128 * tp and not s.dcp_sharded for s in layouts.values())
     assert {name: spec.page_size_bytes for name, spec in layouts.items()} == {
         "main": 2 * tp * index_page_bytes,
         "draft": 2 * tp * index_page_bytes,
-        "index": index_page_bytes,
+        "main.index_cache": index_page_bytes,
     }
     built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
     scheduler_cache = generate_scheduler_kv_cache_config([built])
@@ -152,24 +154,26 @@ def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
 @pytest.mark.parametrize("tp", [2, 4])
 def test_minimax_hybrid_preserves_draft_window(tp, monkeypatch):
     config = _config(tp, 131073)
-    config.compilation_config = SimpleNamespace(static_forward_context={})
-    config.speculative_config = SimpleNamespace(method="dspark")
-    monkeypatch.setattr("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config", lambda: config)
-    assert AscendMiniMaxM3IndexerCache(128, "disabled").get_attn_backend() is AscendMiniMaxM3IndexerBackend
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    backend = AscendMiniMaxM3IndexerCache(128, "hybrid").get_attn_backend()
-    layouts = backend.supported_kv_cache_layouts()
-    assert all(layout.is_block_outermost for layout in layouts)
-    config.cache_config.get_resolved_kv_cache_layout = lambda: layouts[0]
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC
     groups = _minimax_groups(config, tp)
     (target,) = [g for g in groups if "main" in g.layer_names]
     (draft,) = [g for g in groups if "draft" in g.layer_names]
-    assert draft is not target and "index" in target.layer_names
+    assert draft is not target and "main.index_cache" in target.layer_names
     if not vllm_version_is("0.34.0"):
         assert issubclass(target.manager_cls, FullAttentionManager)
         assert issubclass(draft.manager_cls, SlidingWindowManager)
     draft_spec = get_group_layer_layouts(draft)["draft"]
     assert draft_spec.sliding_window == 128
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_minimax_rejects_split_target_tables(tp):
+    config = _config(tp, 131073)
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
+    with pytest.raises(ValueError, match="--disable-hybrid-kv-cache-manager"):
+        _minimax_groups(config, tp)
 
 
 @pytest.mark.parametrize("tp", [2, 4])

@@ -51,17 +51,7 @@ lies at or before its first query's forced current page. When a query has `F` fo
 at most `F` of the `topk` native results still supplies the `topk - F` budget,
 or all eligible pages when fewer exist.
 
-For score-only CANN, unsupported TopK sizes, unsorted metadata or longer
-speculative steps, `local_index_candidates` selects up to
-`topk` complete historical pages from each TP rank. It masks the compact page
-table against each speculative query's absolute position. The metadata builder
-compacts owned pages in ascending logical ID order. For contiguous K=16
-inputs this permits a single stable FP32 score sort. Initial forced pages are
-skipped before sorting so valid negative-infinity scores precede padding.
-The general path first orders IDs, then stably sorts scores.
-Its int32 output stores the exact
-FP32 score bits and the logical ID, with a fixed shape of
-`[index_heads, query_tokens, topk, 2]` per rank.
+Sharded Decode requires native TopK indices and FP32 scores. Unsupported query lengths, TopK sizes or operator outputs raise an error.
 
 After TP AllGather, `merge_index_candidates` merges the candidates for the
 local main KV heads, restores the configured initial and recent pages once per
@@ -70,11 +60,6 @@ The current page must be part of the forced local window. For four index heads
 and K=16, each destination head merges 32 candidates at TP2 or 64 at TP4.
 One kernel orders candidates by score and logical ID, restores forced pages
 and emits the ID-sorted output and counts for the rank's main KV heads.
-The single-device
-`test_sharded_index_selection_matches_global_order` simulates two or four independent
-TP page allocations and checks exact IDs against a global CPU sort, including
-skewed page ownership, negative scores, score ties, empty shards, graph padding
-and speculative queries crossing pages.
 
 ## Parameters
 

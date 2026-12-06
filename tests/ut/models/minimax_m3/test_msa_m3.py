@@ -1519,8 +1519,8 @@ def test_scatter_index_cache_keeps_legacy_op_off_a5(_mock_device_type: MagicMock
     [
         (False, None, True, False),
         (False, None, False, True),
-        (True, None, False, False),
-        (True, ["q_proj"], False, False),
+        (True, None, False, True),
+        (True, ["q_proj"], False, True),
         (True, ["o_proj"], False, True),
         (True, ["o_proj"], True, False),
     ],
@@ -1701,14 +1701,6 @@ def test_packed_indexer_dcp_loads_sharded_main_and_replicated_index_weights(monk
     assert torch.equal(param, expected)
 
 
-@pytest.mark.parametrize(("cp", "heads", "axes"), [(1, 2, (128, 2)), (2, 2, (2, 128)), (4, 1, (128, 1))])
-def test_mooncake_main_cache_layout_follows_indexer_cp(monkeypatch, cp, heads, axes):
-    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config_or_none", lambda: object())
-    monkeypatch.setattr(msa_m3_module, "get_minimax_indexer_cp_size", lambda _: cp)
-    monkeypatch.setattr(msa_m3_module, "get_kv_connector_cache_layout", lambda _: "HND")
-    assert msa_m3_module.AscendMiniMaxM3SparseBackend.get_kv_cache_shape(7, 128, heads, 128) == (2, 7, *axes, 128)
-
-
 @pytest.mark.parametrize("shards", [2, 4])
 def test_sharded_history_pages_keep_graph_addresses_across_steps(shards) -> None:
     builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
@@ -1724,9 +1716,9 @@ def test_sharded_history_pages_keep_graph_addresses_across_steps(shards) -> None
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
-def test_sharded_indexer_uses_manager_block_table(for_capture) -> None:
+def test_sharded_indexer_block_table_is_kernel_granular(for_capture) -> None:
     common = _create_common_attn_metadata(BatchSpec([513], [1]), 512, torch.device("cpu"))
-    builder = MagicMock(uses_manager_block_table=True)
+    builder = MagicMock(block_table_is_kernel_granular=True)
     group = AttentionGroup(
         backend=AscendMiniMaxM3IndexerBackend,
         layer_names=["layer0.attn.index_cache"],
@@ -2178,39 +2170,43 @@ def test_index_score_requests_local_values(fused_index_ops: MagicMock, with_coun
     assert kwargs["init_blocks"] == kwargs["local_blocks"] == 0
 
 
+@pytest.mark.parametrize(
+    "bad_output",
+    [torch.empty(2, 2, 16), (torch.zeros(2, 2, 16, dtype=torch.int32), torch.zeros(2, 2, dtype=torch.int32))],
+)
+def test_sharded_index_score_requires_topk_scores(fused_index_ops, bad_output):
+    fused_index_ops.return_value = bad_output
+    with pytest.raises(RuntimeError, match="return_choice=2"):
+        _minimax_m3_index_score_topk(**_index_score_call_operands(), topk=16, return_values=True)
+
+
 @pytest.mark.parametrize(("query_len", "sorted_ids"), [(257, True), (8, False)])
-def test_sharded_native_topk_falls_back_for_ineligible_metadata(monkeypatch, query_len, sorted_ids):
+def test_sharded_native_topk_rejects_ineligible_metadata(monkeypatch, query_len, sorted_ids):
     context = torch.tensor([20 * 128 - 1], dtype=torch.int32)
     pages = (context.item() + query_len - 1) // 128
     logical = torch.arange(pages, dtype=torch.int32).view(1, -1)
     if not sorted_ids:
         logical = logical.flip(-1)
-    dense = MagicMock(return_value=logical.float().expand(1, query_len, -1))
     monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
     monkeypatch.setattr(msa_m3_npu_module, "_can_use_index_score_topk_fusion", lambda k: True)
-    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_index_score", dense)
-    group = SimpleNamespace(world_size=1, rank_in_group=0, all_gather=lambda x, dim: x)
-    monkeypatch.setattr(msa_m3_npu_module, "get_tp_group", lambda: group)
     query = torch.empty(query_len, 1, 128)
     start_loc = torch.zeros_like(context)
-    indices, counts = msa_m3_npu_module.minimax_m3_index_decode_sharded(
-        query,
-        query,
-        logical,
-        logical,
-        context,
-        torch.tensor([0, query_len]),
-        context,
-        query_len,
-        topk=8,
-        init_blocks=0,
-        local_blocks=1,
-        logical_ids_sorted=sorted_ids,
-        local_start_loc=start_loc,
-    )
-    dense.assert_called_once()
-    assert dense.call_args.args[5] is start_loc
-    assert indices[0, 0].tolist() == list(range(12, 20)) and counts[0, 0] == 8
+    with pytest.raises(ValueError, match="sorted contiguous metadata"):
+        msa_m3_npu_module.minimax_m3_index_decode_sharded(
+            query,
+            query,
+            logical,
+            logical,
+            context,
+            torch.tensor([0, query_len]),
+            context,
+            query_len,
+            topk=8,
+            init_blocks=0,
+            local_blocks=1,
+            logical_ids_sorted=sorted_ids,
+            local_start_loc=start_loc,
+        )
 
 
 def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:

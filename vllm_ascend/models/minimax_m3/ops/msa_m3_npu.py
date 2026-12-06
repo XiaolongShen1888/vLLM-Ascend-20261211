@@ -14,7 +14,6 @@ from vllm.distributed import get_tp_group
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
     index_decode_topk_fused,
-    local_index_candidates,
     merge_index_candidates,
     pack_native_index_candidates,
 )
@@ -504,8 +503,20 @@ def _minimax_m3_index_score_topk(
         local_blocks=local_blocks,
     )
     if return_values:
-        # Both CANN schemas return (indices, values); newer versions append counts.
-        return output[0], output[1]
+        if not isinstance(output, (tuple, list)) or len(output) < 2:
+            raise RuntimeError("Indexer CP requires MsaIndexScore(return_choice=2) to return TopK IDs and FP32 scores")
+        ids, scores = output[:2]
+        shape = (idx_q.shape[1], idx_q.shape[0], topk)
+        if not (
+            isinstance(ids, torch.Tensor)
+            and ids.dtype == torch.int32
+            and ids.shape == shape
+            and isinstance(scores, torch.Tensor)
+            and scores.dtype == torch.float32
+            and scores.shape == shape
+        ):
+            raise RuntimeError("Unexpected MsaIndexScore(return_choice=2) TopK ID or score tensor")
+        return ids, scores
     return _split_fused_index_score_output(output, need_counts=need_counts)
 
 
@@ -652,60 +663,31 @@ def minimax_m3_index_decode_sharded(
     # With at most a page of queries, no compact column lies past the first
     # query's current (forced) page. Of the K best, at most F are globally forced,
     # so K raw candidates still cover the K-F historical slots after filtering.
-    native_topk = (
-        _CANN_INDEX_SCORE_AVAILABLE
-        and logical_ids_sorted
-        and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
+    if not (_CANN_INDEX_SCORE_AVAILABLE and _can_use_index_score_topk_fusion(topk)):
+        raise RuntimeError(f"Indexer CP requires CANN MsaIndexScore(return_choice=2) with supported topk, got {topk}")
+    if not (
+        logical_ids_sorted
         and logical_ids.is_contiguous()
         and context_lens.is_contiguous()
-        and _can_use_index_score_topk_fusion(topk)
-    )
-    if _CANN_INDEX_SCORE_AVAILABLE and local_start_loc is None:
+        and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
+    ):
+        raise ValueError("Indexer CP requires sorted contiguous metadata and a decode query length of at most 128")
+    if local_start_loc is None:
         local_start_loc = torch.zeros_like(local_seq_lens)
-    if native_topk:
-        columns, values = _minimax_m3_index_score_topk(
-            idx_q,
-            kv,
-            local_table,
-            cu_seqlens_q,
-            local_seq_lens,
-            local_start_loc,
-            None,
-            topk=topk,
-            return_values=True,
-        )
-        candidates = pack_native_index_candidates(
-            columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
-        )
-    else:
-        if _CANN_INDEX_SCORE_AVAILABLE:
-            scores = _minimax_m3_index_score(
-                idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None
-            )
-        else:
-            from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import minimax_m3_index_score
-
-            scores = minimax_m3_index_score(
-                idx_q,
-                kv,
-                local_table,
-                cu_seqlens_q,
-                local_seq_lens,
-                local_seq_lens,
-                decode_query_len,
-                local_table.shape[1] * _MSA_INDEX_BLOCK_SIZE,
-                idx_q.shape[1],
-            )
-        candidates = local_index_candidates(
-            scores,
-            logical_ids,
-            context_lens,
-            decode_query_len,
-            topk,
-            init_blocks,
-            local_blocks,
-            logical_ids_sorted=logical_ids_sorted,
-        )
+    columns, values = _minimax_m3_index_score_topk(
+        idx_q,
+        kv,
+        local_table,
+        cu_seqlens_q,
+        local_seq_lens,
+        local_start_loc,
+        None,
+        topk=topk,
+        return_values=True,
+    )
+    candidates = pack_native_index_candidates(
+        columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
+    )
     group = get_tp_group()
     gathered = group.all_gather(candidates, dim=0)
     return merge_index_candidates(
@@ -901,26 +883,7 @@ def minimax_m3_sparse_attn(
     total_kv_blocks: int = -1,
     max_kv_blocks: int = -1,
 ) -> None:
-    if num_kv_heads > 1:
-        key, value = _split_main_kv_cache(kv_cache)
-        if key.shape[1] == num_kv_heads:
-            # Older GBSA releases accept only token-major storage. The Triton
-            # attention reads a strided token-major view without copying cache.
-            from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import minimax_m3_sparse_attn as strided_prefill
-
-            return strided_prefill(
-                q,
-                (key.transpose(1, 2), value.transpose(1, 2)),
-                topk_idx,
-                block_table,
-                cu_seqlens_q,
-                seq_lens,
-                prefix_lens,
-                max_query_len,
-                num_kv_heads,
-                sm_scale,
-                output,
-            )
+    del prefix_lens
     common_args = (
         q,
         kv_cache,
@@ -973,20 +936,6 @@ def minimax_m3_sparse_attn_decode(
         raise ValueError("Decode query tokens must equal request count times decode_query_len")
 
     key, value = _split_main_kv_cache(kv_cache)
-    if num_kv_heads > 1 and key.shape[1] == num_kv_heads:
-        from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import minimax_m3_sparse_attn_decode as strided_decode
-
-        return strided_decode(
-            q,
-            (key.transpose(1, 2), value.transpose(1, 2)),
-            topk_idx,
-            block_table,
-            seq_lens,
-            num_kv_heads,
-            sm_scale,
-            output,
-            decode_query_len,
-        )
     # The model metadata builder prepares this immutable uniform prefix once
     # per query length, outside the per-layer attention/graph execution.
     # Keep the fallback for direct callers that do not supply model metadata.

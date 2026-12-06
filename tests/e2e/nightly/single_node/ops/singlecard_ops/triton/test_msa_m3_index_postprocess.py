@@ -16,8 +16,6 @@ from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
     build_index_decode_metadata,
     build_local_index_pages,
     index_decode_topk_fused,
-    local_index_candidates,
-    merge_index_candidates,
     remap_index_slots,
 )
 
@@ -187,92 +185,6 @@ def test_fused_index_decode_metadata_matches_split_kernels_on_replay(shards, ran
         assert [b.data_ptr() for b in buffers] == pointers
 
 
-@pytest.mark.parametrize("decode", [False, True])
-def test_multihead_transfer_cache_attention(decode):
-    # Two KV heads per TP2 rank. Keep the two physical blocks in reverse
-    # logical order so a head/token or physical-page mix-up changes the output.
-    rng = torch.Generator().manual_seed(112)
-    q = torch.randn(3, 32, 128, generator=rng).bfloat16()
-    k, v = (torch.randn(2, 2, 128, 128, generator=rng).bfloat16() for _ in range(2))
-    ids = torch.tensor([[1, 0]], dtype=torch.int32)
-    seq = torch.tensor([131], dtype=torch.int32, device="npu")
-    cu = torch.tensor([0, 3], dtype=torch.int32, device="npu")
-    prefix = torch.tensor([128], dtype=torch.int32, device="npu")
-    topk = torch.tensor([0, 1] + [-1] * 14, dtype=torch.int32).expand(2, 3, 16).contiguous().npu()
-    nq, cache, bt = q.npu(), (k.npu(), v.npu()), ids.npu()
-    out = torch.empty_like(nq)
-    scale = 128**-0.5
-    if decode:
-        msa_m3_npu.minimax_m3_sparse_attn_decode(nq, cache, topk, bt, seq, 2, scale, out, 3)
-    else:
-        msa_m3_npu.minimax_m3_sparse_attn(nq, cache, topk, bt, cu, seq, prefix, 3, 2, scale, out)
-    k, v = (x[ids[0].long()].transpose(1, 2).reshape(-1, 2, 128).repeat_interleave(16, dim=1).float() for x in (k, v))
-    expected = []
-    for i, query in enumerate(q.float()):
-        end = 129 + i
-        weights = (k[:end] * query).sum(-1).mul(scale).softmax(dim=0)
-        expected.append((v[:end] * weights[:, :, None]).sum(0))
-    torch.testing.assert_close(out.cpu().float(), torch.stack(expected), atol=0.012, rtol=0.025)
-
-
-@pytest.mark.parametrize(("init", "local"), [(0, 1), (2, 3)])
-@pytest.mark.parametrize("logical_ids_sorted", [False, True])
-@pytest.mark.parametrize("tp", [2, 4])
-def test_sharded_index_selection_matches_global_order(init, local, logical_ids_sorted, tp):
-    heads, topk, query_len, width = 4, 16, 8, 1034
-    context = torch.tensor([-8, 126, 2047, 127997], dtype=torch.int32)
-    context_npu = context.npu()
-    tokens = context.numel() * query_len
-    rng = torch.Generator().manual_seed(2026)
-    global_scores = torch.randint(-4, 4, (heads, tokens, width), generator=rng).float()
-    # Shuffle pages across at least two owners, including an empty TP4 shard.
-    owners = torch.randint(0, max(2, tp - 1), (context.numel(), width), generator=rng)
-    # Exercise a rank with multiple occupied tiles, including negative cutoffs.
-    owners[-1, :640] = 0
-    global_scores[:, -query_len:] -= 8
-    global_scores[:, 2 * query_len] = -torch.inf
-    chunks = []
-    for rank in range(tp):
-        ids = torch.full((context.numel(), width), -1, dtype=torch.int32)
-        for request, prefix in enumerate(context.tolist()):
-            history = max(0, (prefix + query_len - 1) // 128)
-            owned = torch.nonzero(owners[request, :history] == rank).flatten()
-            if not logical_ids_sorted:
-                owned = owned[torch.randperm(owned.numel(), generator=rng)]
-            ids[request, : len(owned)] = owned.int()
-        columns = ids.repeat_interleave(query_len, dim=0).unsqueeze(0).expand(heads, -1, -1)
-        scores = global_scores.gather(-1, columns.clamp_min(0).long())
-        chunks.append(
-            local_index_candidates(
-                scores.npu(),
-                ids.npu(),
-                context_npu,
-                query_len,
-                topk,
-                init,
-                local,
-                logical_ids_sorted=logical_ids_sorted,
-            )
-        )
-    gathered = torch.cat(chunks, dim=0)
-    for rank in range(tp):
-        indices, counts = merge_index_candidates(gathered, context_npu, query_len, tp, rank, init, local)
-        indices, counts = indices.cpu(), counts.cpu()
-        local_heads = heads // tp
-        assert indices.shape == (local_heads, tokens, topk) and counts.shape == (local_heads, tokens)
-        for q in range(tokens):
-            visible = max(0, (int(context[q // query_len]) + q % query_len + 128) // 128)
-            local_start = max(visible - local, 0)
-            prefix = min(init, local_start)
-            forced = [*range(prefix), *range(local_start, visible)]
-            for head in range(local_heads):
-                scores = global_scores[rank * local_heads + head, q].tolist()
-                history = sorted(range(prefix, local_start), key=lambda j: (-scores[j], j))
-                expected = sorted(forced + history[: topk - len(forced)])
-                assert counts[head, q].item() == len(expected)
-                assert indices[head, q].tolist() == expected + [-1] * (topk - len(expected))
-
-
 @pytest.mark.parametrize("topk", [16, 24])
 @pytest.mark.parametrize("installed", [False, True], ids=["contract", "installed"])
 def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed):
@@ -344,52 +256,6 @@ def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed
             expected = sorted(forced + best)
             assert counts[head, token].item() == len(expected)
             assert indices[head, token].tolist() == expected + [-1] * (topk - len(expected))
-
-
-def test_sharded_index_selection_uses_dense_history_score(monkeypatch):
-    # One worker isolates the toolchain's real raw MsaIndexScore/Triton scorer;
-    # the four-rank candidate exchange is covered above.
-    def gather(tensor, dim):
-        assert dim == 0
-        return tensor
-
-    monkeypatch.setattr(
-        msa_m3_npu, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0, all_gather=gather)
-    )
-    width, heads, query_len, topk = 32, 4, 8, 16
-    context = torch.tensor([2046, 3836, -query_len], dtype=torch.int32)
-    tokens = len(context) * query_len
-    iq = torch.zeros((tokens, heads, 128), dtype=torch.bfloat16)
-    signs = torch.tensor([1, -1, 1, -1], dtype=torch.bfloat16)
-    iq[:, :, 0] = signs
-    kv = torch.zeros((width, 128, 128), dtype=torch.bfloat16)
-    kv[:, :, 0] = torch.arange(width)[:, None]
-    ids = torch.full((len(context), width), -1, dtype=torch.int32)
-    history = ((context + query_len - 1) // 128).clamp_min(0)
-    for row, n in enumerate(history.tolist()):
-        ids[row, :n] = torch.arange(n - 1, -1, -1)
-    physical = (7 * ids + 3) % width
-    indices, counts = msa_m3_npu.minimax_m3_index_decode_sharded(
-        iq.npu(),
-        kv.npu(),
-        physical.npu(),
-        ids.npu(),
-        (history * 128).npu(),
-        (torch.arange(len(context) + 1, dtype=torch.int32) * query_len).npu(),
-        context.npu(),
-        query_len,
-        topk=topk,
-        init_blocks=0,
-        local_blocks=1,
-    )
-    indices, counts = indices.cpu(), counts.cpu()
-    for head in range(heads):
-        for q in range(tokens):
-            own = (int(context[q // query_len]) + q % query_len) // 128
-            selected = sorted(range(own), key=lambda j: -int(signs[head]) * ((7 * j + 3) % width))[: topk - 1]
-            expected = sorted([own, *selected]) if own >= 0 else []
-            assert counts[head, q].item() == len(expected)
-            assert indices[head, q].tolist() == expected + [-1] * (topk - len(expected))
 
 
 @pytest.mark.skipif(

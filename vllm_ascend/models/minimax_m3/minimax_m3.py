@@ -263,16 +263,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
         self._use_fused_qkv_indexer = _use_fused_qkv_indexer(quant_config, prefix)
-        if replicate_index_query and vllm_config.lora_config is not None:
-            from vllm.lora.utils import is_in_target_modules
-
-            # The native QKV LoRA wrapper only recognizes the three-way projection.
-            if is_in_target_modules(
-                f"{prefix}.qkv_proj",
-                vllm_config.lora_config.target_modules,
-                MiniMaxM3SparseForCausalLM.packed_modules_mapping,
-            ):
-                self._use_fused_qkv_indexer = False
         _register_m3_sparse_packed_modules(quant_config, self._use_fused_qkv_indexer)
 
         if self._use_fused_qkv_indexer:
@@ -419,7 +409,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             key_cache,
             value_cache,
             main_meta.slot_mapping[:num_tokens],
-            use_bnsd=self.num_kv_heads > 1 and key_cache.shape[1] == self.num_kv_heads,
         )
 
         idx_cache = self.indexer.index_cache.kv_cache
@@ -543,9 +532,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
-        if self.num_kv_heads > 1 and key_cache.shape[1] == self.num_kv_heads:
-            # The fused writer accepts a token-major view of the HND transfer cache.
-            key_cache, value_cache = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
