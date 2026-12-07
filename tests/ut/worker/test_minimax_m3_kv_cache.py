@@ -10,13 +10,13 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is
@@ -79,8 +79,11 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
 
 def _minimax_groups(config, tp):
     args = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    attention = SimpleNamespace(
+        num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto"
+    )
     specs = {
-        "main": FullAttentionSpec(block_size=128, **args),
+        "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
         "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
         "main.index_cache": AscendSFAIndexerCacheSpec(
             block_size=128 * tp, indexer_cp_size=tp, max_tp_shards=tp, **args
@@ -149,6 +152,20 @@ def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
             tensors = (tensors,)
         assert sum(t.untyped_storage().nbytes() for t in tensors) == 5 * layouts[name].page_size_bytes
     assert config.parallel_config.decode_context_parallel_size == 1
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_minimax_model_declares_unified_main_span(tp, enabled, hybrid):
+    config = _config(tp, 131073)
+    config.attention_config.indexer_decode_cp = enabled
+    config.scheduler_config.disable_hybrid_kv_cache_manager = not hybrid
+    attention = SimpleNamespace(
+        num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto"
+    )
+    spec = MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config)
+    assert spec.block_size == (128 * tp if enabled and not hybrid else 128)
 
 
 @pytest.mark.parametrize("tp", [2, 4])

@@ -2257,6 +2257,80 @@ def test_sharded_score_fallback(monkeypatch, cann, fusion, query_len, init, loca
     group.all_gather.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["old_signature", "indices_only", "integer_counts", "native_scores", "type_error", "value_error", "runtime_error"],
+)
+def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, mode):
+    query_len, topk, width = 8, 16, 12
+    query = torch.empty(query_len, 4, 128)
+    cache = torch.empty(24, 128, 128)
+    table = torch.arange(1, width + 1, dtype=torch.int32)[None, :]
+    context = torch.tensor([18 * 128 - 3], dtype=torch.int32)
+    indices = torch.arange(topk, dtype=torch.int32).expand(4, query_len, -1)
+    scores = torch.ones(indices.shape)
+    counts = torch.full((4, query_len), topk, dtype=torch.int32)
+    raw = torch.arange(width).float().expand(4, query_len, -1)
+    error_types = {"type_error": TypeError, "value_error": ValueError, "runtime_error": RuntimeError}
+    error = error_types[mode]("return_choice=2 operator failure") if mode in error_types else None
+    if mode == "old_signature":
+        fused_index_ops.__signature__ = _index_score_wrapper(with_return_choice=False).__signature__
+
+    def score(*args, **kwargs):
+        if "return_choice" not in kwargs:
+            return raw
+        if error is not None:
+            raise error
+        if mode == "indices_only":
+            return indices
+        return indices, counts if mode == "integer_counts" else scores
+
+    fused_index_ops.side_effect = score
+    candidates = torch.empty(4, query_len, topk, 2, dtype=torch.int32)
+    group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=MagicMock(return_value=candidates))
+    native_pack = MagicMock(return_value=candidates)
+    scored_pack = MagicMock(return_value=candidates)
+    merge = MagicMock(return_value=(indices, counts))
+    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
+    monkeypatch.setattr(msa_m3_npu_module, "get_tp_group", lambda: group)
+    monkeypatch.setattr(msa_m3_npu_module, "pack_native_index_candidates", native_pack)
+    monkeypatch.setattr(msa_m3_npu_module, "pack_scored_index_candidates", scored_pack)
+    monkeypatch.setattr(msa_m3_npu_module, "merge_index_candidates", merge)
+    operands = dict(
+        idx_q=query,
+        kv=cache,
+        local_table=table,
+        logical_ids=table,
+        local_seq_lens=context,
+        cu_seqlens_q=torch.tensor([0, query_len]),
+        context_lens=context,
+        decode_query_len=query_len,
+        topk=topk,
+        init_blocks=2,
+        local_blocks=4,
+        index_block_table=table,
+    )
+    if error is not None:
+        with pytest.raises(type(error)) as caught:
+            msa_m3_npu_module.minimax_m3_index_decode_sharded(**operands)
+        assert caught.value is error
+        fused_index_ops.assert_called_once()
+        group.all_gather.assert_not_called()
+        merge.assert_not_called()
+        return
+
+    actual = msa_m3_npu_module.minimax_m3_index_decode_sharded(**operands)
+    assert actual[0] is indices and actual[1] is counts
+    native = mode == "native_scores"
+    assert native_pack.called == native and scored_pack.called != native
+    expected_choices = [None] if mode == "old_signature" else [2] if native else [2, None]
+    assert [call.kwargs.get("return_choice") for call in fused_index_ops.call_args_list] == expected_choices
+    if not native:
+        assert scored_pack.call_args.args[-2:] == (2, 4)
+    assert merge.call_args.args[-2:] == ((2, 4) if native else (0, 0))
+    group.all_gather.assert_called_once_with(candidates, dim=0)
+
+
 def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:
     operands = _index_score_call_operands()
     indices = torch.zeros(2, 2, 3, dtype=torch.int32)

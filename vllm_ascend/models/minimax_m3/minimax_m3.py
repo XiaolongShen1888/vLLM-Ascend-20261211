@@ -372,8 +372,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        block_size = vllm_config.cache_config.block_size
+        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
+        if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            # Match Index K's logical span in the native unified cache.
+            block_size *= indexer_cp
         return FullAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             head_size_v=self.head_dim,

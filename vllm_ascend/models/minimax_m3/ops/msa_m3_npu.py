@@ -656,6 +656,7 @@ def minimax_m3_index_decode_sharded(
 
     group = get_tp_group()
     candidates = None
+    forced_at_merge = (init_blocks, local_blocks)
     # The native compact table excludes the final page. It can omit that
     # page only when it is forced and no future history can displace TopK.
     if (
@@ -667,22 +668,17 @@ def minimax_m3_index_decode_sharded(
     ):
         if local_start_loc is None:
             local_start_loc = torch.zeros_like(local_seq_lens)
-        try:
-            columns, values = _minimax_m3_index_score_topk(
-                idx_q,
-                kv,
-                local_table,
-                cu_seqlens_q,
-                local_seq_lens,
-                local_start_loc,
-                None,
-                topk=topk,
-                return_values=True,
-            )
-        except (TypeError, ValueError, RuntimeError) as exc:
-            if "return_choice" not in str(exc).lower():
-                raise
-            values = None
+        columns, values = _minimax_m3_index_score_topk(
+            idx_q,
+            kv,
+            local_table,
+            cu_seqlens_q,
+            local_seq_lens,
+            local_start_loc,
+            None,
+            topk=topk,
+            return_values=True,
+        )
         if values is not None:
             candidates = pack_native_index_candidates(
                 columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
@@ -709,11 +705,11 @@ def minimax_m3_index_decode_sharded(
         )
         # Forced scores are already in the candidate payload, including when
         # the initial and recent pages compete for fewer than their total K.
-        init_blocks = local_blocks = 0
+        forced_at_merge = (0, 0)
 
     gathered = group.all_gather(candidates, dim=0)
     return merge_index_candidates(
-        gathered, context_lens, decode_query_len, group.world_size, group.rank_in_group, init_blocks, local_blocks
+        gathered, context_lens, decode_query_len, group.world_size, group.rank_in_group, *forced_at_merge
     )
 
 

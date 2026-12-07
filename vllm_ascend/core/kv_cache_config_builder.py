@@ -100,7 +100,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -129,18 +129,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        release = vllm_version_is("0.34.0")
-        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
-        if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-            # Align the target spans for the native unified cache. Hybrid planning
-            # must retain the native main and draft spans on both P and D.
-            kv_cache_spec = kv_cache_spec.copy()
-            for name, layer in kv_cache_spec.items():
-                if f"{name}.index_cache" in kv_cache_spec:
-                    spec = layer if release else layer.spec
-                    spec = replace(spec, block_size=vllm_config.cache_config.block_size * indexer_cp)
-                    kv_cache_spec[name] = spec if release else replace(layer, spec=spec)
-        if release:
+        if vllm_version_is("0.34.0"):
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
