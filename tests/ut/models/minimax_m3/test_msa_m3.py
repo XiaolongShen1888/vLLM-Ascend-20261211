@@ -2174,39 +2174,87 @@ def test_index_score_requests_local_values(fused_index_ops: MagicMock, with_coun
     "bad_output",
     [torch.empty(2, 2, 16), (torch.zeros(2, 2, 16, dtype=torch.int32), torch.zeros(2, 2, dtype=torch.int32))],
 )
-def test_sharded_index_score_requires_topk_scores(fused_index_ops, bad_output):
+def test_sharded_index_score_handles_old_output(fused_index_ops, bad_output):
     fused_index_ops.return_value = bad_output
-    with pytest.raises(RuntimeError, match="return_choice=2"):
-        _minimax_m3_index_score_topk(**_index_score_call_operands(), topk=16, return_values=True)
+    _, scores = _minimax_m3_index_score_topk(**_index_score_call_operands(), topk=16, return_values=True)
+    assert scores is None
 
 
-@pytest.mark.parametrize(("query_len", "sorted_ids"), [(257, True), (8, False)])
-def test_sharded_native_topk_rejects_ineligible_metadata(monkeypatch, query_len, sorted_ids):
-    context = torch.tensor([20 * 128 - 1], dtype=torch.int32)
-    pages = (context.item() + query_len - 1) // 128
-    logical = torch.arange(pages, dtype=torch.int32).view(1, -1)
-    if not sorted_ids:
-        logical = logical.flip(-1)
-    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
-    monkeypatch.setattr(msa_m3_npu_module, "_can_use_index_score_topk_fusion", lambda k: True)
-    query = torch.empty(query_len, 1, 128)
-    start_loc = torch.zeros_like(context)
-    with pytest.raises(ValueError, match="sorted contiguous metadata"):
-        msa_m3_npu_module.minimax_m3_index_decode_sharded(
-            query,
-            query,
-            logical,
-            logical,
-            context,
-            torch.tensor([0, query_len]),
-            context,
-            query_len,
-            topk=8,
-            init_blocks=0,
-            local_blocks=1,
-            logical_ids_sorted=sorted_ids,
-            local_start_loc=start_loc,
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("n", [1, 4])
+def test_index_table_uses_final_group_span(tp, n):
+    builder = AscendMiniMaxM3IndexerMetadataBuilder.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
+    builder.index_page_offsets = torch.arange(n, dtype=torch.int32)
+    builder.max_decode_reqs = 3
+    builder.expanded_index_tables = {}
+    table = torch.tensor([[7, 5, -1], [11, 9, 3]], dtype=torch.int32)
+    view = builder._local_index_block_table(table)
+    if n == 1:
+        assert view is table
+    address = view.data_ptr()
+    table[0, 0] = 12
+    replay = builder._local_index_block_table(table)
+    expected = torch.tensor([[b * n + j for b in row for j in range(n)] for row in table.tolist()], dtype=table.dtype)
+    assert replay.data_ptr() == address and torch.equal(replay, expected)
+    for rank in range(tp):
+        pages, _ = msa_m3_module._prefill_index_pages(
+            replay, torch.tensor([128 * tp * n, 128 * tp * n - 1]), tp, rank, 1
         )
+        assert pages.tolist() == [12 * n + j for j in range(n)] + [11 * n + j for j in range(n)]
+
+
+@pytest.mark.parametrize(
+    ("cann", "fusion", "query_len", "init", "local", "attempt_topk"),
+    [
+        (True, True, 8, 0, 1, True),
+        (True, False, 8, 0, 1, False),
+        (True, True, 8, 0, 0, False),
+        (True, True, 8, 7, 4, False),
+        (True, True, 129, 1, 1, False),
+        (False, False, 8, 0, 0, False),
+    ],
+)
+def test_sharded_score_fallback(monkeypatch, cann, fusion, query_len, init, local, attempt_topk):
+    tp, rank, width, topk = 2, 1, 12, 8
+    ctx = torch.tensor([18 * 128 - 3], dtype=torch.int32)
+    query = torch.empty(query_len, 4, 128)
+    table = torch.arange(1, width + 1, dtype=torch.int32)[None, :]
+    raw = torch.arange(width).float().expand(4, query_len, -1)
+    cann_score, triton_score, fused = (
+        MagicMock(return_value=raw),
+        MagicMock(return_value=raw),
+        MagicMock(return_value=(table, None)),
+    )
+    group = SimpleNamespace(
+        world_size=tp,
+        rank_in_group=rank,
+        all_gather=MagicMock(side_effect=lambda x, dim: torch.cat((torch.full_like(x, -1), x), dim)),
+    )
+    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", cann)
+    monkeypatch.setattr(msa_m3_npu_module, "_can_use_index_score_topk_fusion", lambda k: fusion)
+    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_index_score_topk", fused)
+    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_index_score", cann_score)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_index_score", triton_score)
+    monkeypatch.setattr(msa_m3_npu_module, "get_tp_group", lambda: group)
+    msa_m3_npu_module.minimax_m3_index_decode_sharded(
+        query,
+        query,
+        table,
+        table,
+        ctx,
+        torch.tensor([0, query_len]),
+        ctx,
+        query_len,
+        topk=topk,
+        init_blocks=init,
+        local_blocks=local,
+        index_block_table=table,
+    )
+    assert fused.called == attempt_topk and cann_score.called == cann and triton_score.called != cann
+    lengths = (cann_score if cann else triton_score).call_args.args[4]
+    visible = [ctx.item() + j + 1 for j in range(query_len)]
+    assert lengths.tolist() == [v // 256 * 128 + max(0, v % 256 - 128) for v in visible]
+    group.all_gather.assert_called_once()
 
 
 def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:

@@ -411,7 +411,8 @@ class MooncakeBaseConnectorScheduler:
         # Ordinary DCP and Indexer CP are mutually exclusive. This width is used
         # for layers whose transfer metadata marks them as sequence-sharded.
         indexer_cp = get_minimax_indexer_cp_size(vllm_config)
-        self.dcp_size = indexer_cp if indexer_cp > 1 else vllm_config.parallel_config.decode_context_parallel_size
+        self.block_table_dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_size = indexer_cp if indexer_cp > 1 else self.block_table_dcp_size
         self.max_device_id = (
             self.tp_size
             * vllm_config.parallel_config.data_parallel_size
@@ -522,7 +523,9 @@ class MooncakeBaseConnectorScheduler:
                 )
                 transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
-                cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
+                # Indexer CP shards storage within a logical block. Only
+                # ordinary DCP multiplies the scheduler block's token span.
+                cp_size = self.block_table_dcp_size if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
                 transfer_block_ids.append(blocks[:num_prompt_blocks])
         return tuple(transfer_block_ids)

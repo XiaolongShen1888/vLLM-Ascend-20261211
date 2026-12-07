@@ -193,7 +193,7 @@ def test_routing_and_block_mapping_follow_layout(
 def test_scheduler_prompt_blocks_follow_layout(sharded, expected):
     cls = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})
     scheduler = cls()
-    scheduler.dcp_size = 2
+    scheduler.block_table_dcp_size = 2
     scheduler.group_unique_specs = [[FullAttentionSpec(dcp_sharded=sharded)]]
     scheduler.group_block_size = [16]
     assert scheduler._get_transfer_block_ids(([0, 1, 2, 3, 4],), 64) == (expected,)

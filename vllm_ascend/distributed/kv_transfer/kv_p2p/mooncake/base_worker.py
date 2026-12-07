@@ -413,6 +413,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.layer_name_to_group_index: dict[str, int] = {}
         self.layer_name_to_spec_index: dict[str, int] = {}
 
+        indexer_cp = get_minimax_indexer_cp_size(self.vllm_config)
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
             group_spec = get_group_layout(group)
             group_spec_indices: list[int] = []
@@ -424,10 +425,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     layer_spec = group_spec
                 if isinstance(layer_spec, AscendSFAIndexerCacheSpec) and layer_spec.indexer_cp_size > 1:
                     # Transfer uses rank-local token spans. The scheduler still
-                    # clips the shared table by its full logical block size.
+                    # clips each group table by its full logical block size.
                     layer_spec = replace(
                         layer_spec, block_size=layer_spec.local_block_size, indexer_cp_size=1, dcp_sharded=True
                     )
+                elif indexer_cp > 1:
+                    layer_spec = replace(layer_spec, dcp_sharded=False)
                 spec_index = next(
                     (index for index in group_spec_indices if self.kv_cache_specs[index] == layer_spec),
                     -1,

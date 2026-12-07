@@ -16,6 +16,7 @@ from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
     index_decode_topk_fused,
     merge_index_candidates,
     pack_native_index_candidates,
+    pack_scored_index_candidates,
 )
 from vllm_ascend.utils import enable_custom_op
 
@@ -503,20 +504,18 @@ def _minimax_m3_index_score_topk(
         local_blocks=local_blocks,
     )
     if return_values:
-        if not isinstance(output, (tuple, list)) or len(output) < 2:
-            raise RuntimeError("Indexer CP requires MsaIndexScore(return_choice=2) to return TopK IDs and FP32 scores")
-        ids, scores = output[:2]
-        shape = (idx_q.shape[1], idx_q.shape[0], topk)
+        # Older wrappers can return IDs alone, or IDs and integer counts.
+        indices = output[0] if isinstance(output, (tuple, list)) else output
+        scores = output[1] if isinstance(output, (tuple, list)) and len(output) > 1 else None
         if not (
-            isinstance(ids, torch.Tensor)
-            and ids.dtype == torch.int32
-            and ids.shape == shape
+            isinstance(indices, torch.Tensor)
+            and indices.dtype == torch.int32
             and isinstance(scores, torch.Tensor)
             and scores.dtype == torch.float32
-            and scores.shape == shape
+            and indices.shape == scores.shape == (idx_q.shape[1], idx_q.shape[0], topk)
         ):
-            raise RuntimeError("Unexpected MsaIndexScore(return_choice=2) TopK ID or score tensor")
-        return ids, scores
+            scores = None
+        return indices, scores
     return _split_fused_index_score_output(output, need_counts=need_counts)
 
 
@@ -649,46 +648,69 @@ def minimax_m3_index_decode_sharded(
     topk: int,
     init_blocks: int,
     local_blocks: int,
-    logical_ids_sorted: bool = False,
+    index_block_table: torch.Tensor,
     local_start_loc: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score complete owner-local pages and exchange fixed-size candidates over TP."""
-    # Import after the model's toolchain probe; msa_m3 imports this module.
-    from vllm_ascend.models.minimax_m3.msa_m3 import _CANN_INDEX_SCORE_AVAILABLE
+    """Select owner-local candidates, then merge them on the destination head rank."""
+    from vllm_ascend.models.minimax_m3.msa_m3 import _CANN_INDEX_SCORE_AVAILABLE, minimax_m3_index_score
 
-    if not (init_blocks >= 0 and local_blocks >= 1 and init_blocks + local_blocks <= topk):
-        raise ValueError("Sharded Index K requires a forced current block and enough TopK slots for all forced blocks")
-    if decode_query_len <= 0 or idx_q.shape[0] != context_lens.numel() * decode_query_len:
-        raise ValueError("Sharded Index K requires uniform decode query lengths")
-    # With at most a page of queries, no compact column lies past the first
-    # query's current (forced) page. Of the K best, at most F are globally forced,
-    # so K raw candidates still cover the K-F historical slots after filtering.
-    if not (_CANN_INDEX_SCORE_AVAILABLE and _can_use_index_score_topk_fusion(topk)):
-        raise RuntimeError(f"Indexer CP requires CANN MsaIndexScore(return_choice=2) with supported topk, got {topk}")
-    if not (
-        logical_ids_sorted
-        and logical_ids.is_contiguous()
-        and context_lens.is_contiguous()
-        and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
-    ):
-        raise ValueError("Indexer CP requires sorted contiguous metadata and a decode query length of at most 128")
-    if local_start_loc is None:
-        local_start_loc = torch.zeros_like(local_seq_lens)
-    columns, values = _minimax_m3_index_score_topk(
-        idx_q,
-        kv,
-        local_table,
-        cu_seqlens_q,
-        local_seq_lens,
-        local_start_loc,
-        None,
-        topk=topk,
-        return_values=True,
-    )
-    candidates = pack_native_index_candidates(
-        columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
-    )
     group = get_tp_group()
+    candidates = None
+    # The native compact table excludes the final page. It can omit that
+    # page only when it is forced and no future history can displace TopK.
+    if (
+        _CANN_INDEX_SCORE_AVAILABLE
+        and local_blocks >= 1
+        and init_blocks + local_blocks <= topk
+        and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
+        and _can_use_index_score_topk_fusion(topk)
+    ):
+        if local_start_loc is None:
+            local_start_loc = torch.zeros_like(local_seq_lens)
+        try:
+            columns, values = _minimax_m3_index_score_topk(
+                idx_q,
+                kv,
+                local_table,
+                cu_seqlens_q,
+                local_seq_lens,
+                local_start_loc,
+                None,
+                topk=topk,
+                return_values=True,
+            )
+        except (TypeError, ValueError, RuntimeError) as exc:
+            if "return_choice" not in str(exc).lower():
+                raise
+            values = None
+        if values is not None:
+            candidates = pack_native_index_candidates(
+                columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
+            )
+
+    if candidates is None:
+        # Give each query its own causal end on this rank. This also scores
+        # an unforced partial page and DSpark queries straddling a page.
+        block = _MSA_INDEX_BLOCK_SIZE
+        q = torch.arange(idx_q.shape[0] + 1, dtype=torch.int32, device=idx_q.device)
+        visible = (context_lens.repeat_interleave(decode_query_len) + q[:-1] % decode_query_len + 1).clamp_min(0)
+        stripe = block * group.world_size
+        local_lens = visible // stripe * block + (visible % stripe - group.rank_in_group * block).clamp(0, block)
+        table = index_block_table.repeat_interleave(decode_query_len, dim=0)
+        physical = table.clamp_min(0)
+        if _CANN_INDEX_SCORE_AVAILABLE:
+            scores = _minimax_m3_index_score(idx_q, kv, physical, q, local_lens, torch.zeros_like(local_lens), None)
+        else:
+            scores = minimax_m3_index_score(
+                idx_q, kv, physical, q, local_lens, local_lens - 1, 1, table.shape[1] * block, idx_q.shape[1]
+            )
+        candidates = pack_scored_index_candidates(
+            scores, table, visible, group.world_size, group.rank_in_group, topk, init_blocks, local_blocks
+        )
+        # Forced scores are already in the candidate payload, including when
+        # the initial and recent pages compete for fewer than their total K.
+        init_blocks = local_blocks = 0
+
     gathered = group.all_gather(candidates, dim=0)
     return merge_index_candidates(
         gathered, context_lens, decode_query_len, group.world_size, group.rank_in_group, init_blocks, local_blocks

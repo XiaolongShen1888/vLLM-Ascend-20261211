@@ -131,15 +131,15 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """
         release = vllm_version_is("0.34.0")
         indexer_cp = get_minimax_indexer_cp_size(vllm_config)
-        if indexer_cp > 1:
-            # Main KV and Index K share logical block IDs. Index K budgets one
-            # local page per ID. Native grouping still controls the draft window.
+        if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            # Align the target spans for the native unified cache. Hybrid planning
+            # must retain the native main and draft spans on both P and D.
             kv_cache_spec = kv_cache_spec.copy()
-            block_size = vllm_config.cache_config.block_size * indexer_cp
             for name, layer in kv_cache_spec.items():
-                spec = layer if release else layer.spec
-                spec = replace(spec, block_size=block_size, dcp_sharded=False)
-                kv_cache_spec[name] = spec if release else replace(layer, spec=spec)
+                if f"{name}.index_cache" in kv_cache_spec:
+                    spec = layer if release else layer.spec
+                    spec = replace(spec, block_size=vllm_config.cache_config.block_size * indexer_cp)
+                    kv_cache_spec[name] = spec if release else replace(layer, spec=spec)
         if release:
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:
@@ -147,26 +147,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-
-        if indexer_cp > 1:
-            # Index K registers under its target attention layer. Draft layers
-            # may have their own native sliding-window group.
-            index_layers = {name for name in kv_cache_spec if name.endswith(".index_cache")}
-            target_layers = index_layers | {name.removesuffix(".index_cache") for name in index_layers}
-            layouts = {
-                name: (group_id, spec.block_size)
-                for group_id, group in enumerate(groups)
-                for name, spec in get_group_layer_layouts(group).items()
-                if name in target_layers
-            }
-            tables = set(layouts.values())
-            if target_layers and (
-                layouts.keys() != target_layers or len(tables) != 1 or next(iter(tables))[1] != block_size
-            ):
-                raise ValueError(
-                    f"MiniMax Indexer CP requires main KV and Index K to share one {block_size}-token block table. "
-                    f"Planned target (group, span): {sorted(tables)}. Use --disable-hybrid-kv-cache-manager."
-                )
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)

@@ -126,7 +126,7 @@ def _remap_index_slots(source, output, count, rank, SHARDS: tl.constexpr, BLOCK:
 
 
 def remap_index_slots(source, output, shards, rank):
-    """Convert a shared-table slot to the single local Index K page per block."""
+    """Map this Index K group's token slots to owner-local 128-token pages."""
     if source.numel():
         tile = 256
         _remap_index_slots[(triton.cdiv(source.numel(), tile),)](
@@ -229,6 +229,21 @@ def _rank_index_candidates(scores, ids, valid, topk):
     return ids, values.contiguous()
 
 
+def pack_scored_index_candidates(scores, table, visible_tokens, world, rank, topk, init_blocks, local_blocks):
+    """Apply the main score-path priorities in global page order before ranking each shard."""
+    width = min(table.shape[1], scores.shape[-1])
+    ids = torch.arange(width, device=table.device, dtype=torch.int32) * world + rank
+    visible = (visible_tokens[:, None] + _SPARSE_BLOCK_SIZE - 1) // _SPARSE_BLOCK_SIZE
+    valid = (ids < visible) & (table[:, :width] >= 0)
+    scores = scores[..., :width]
+    if init_blocks:
+        scores = torch.where(ids < init_blocks, 1e30, scores)
+    if local_blocks:
+        scores = torch.where(ids >= visible - local_blocks, 1e29, scores)
+    selected, values = _rank_index_candidates(scores, ids.expand_as(scores), valid.expand_as(scores), topk)
+    return torch.stack((values.view(torch.int32), selected), dim=-1)
+
+
 def _visible_index_blocks(context_lens, query_len):
     tokens = context_lens.shape[0] * query_len
     offset = torch.arange(tokens, dtype=context_lens.dtype, device=context_lens.device) % query_len
@@ -268,8 +283,6 @@ def _pack_native_index_candidates(
 def pack_native_index_candidates(columns, scores, logical_ids, context_lens, query_len, init_blocks, local_blocks):
     """Translate native compact columns and FP32 scores into the TP candidate payload."""
     heads, tokens, topk = columns.shape
-    if columns.dtype != torch.int32 or scores.dtype != torch.float32 or columns.shape != scores.shape:
-        raise ValueError("Expected matching int32 columns and FP32 native TopK scores")
     if logical_ids.shape[1] >= FP32_INDEX_SENTINEL:
         raise ValueError("Logical block IDs exceed the FP32 merge key range")
     packed = columns.new_empty((heads, tokens, topk, 2))

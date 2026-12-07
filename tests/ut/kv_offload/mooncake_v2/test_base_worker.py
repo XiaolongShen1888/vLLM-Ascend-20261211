@@ -88,6 +88,7 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0", "layer.1"], kv_cache_spec=uniform)]
     )
 
+    worker.vllm_config = SimpleNamespace(attention_config=None)
     worker._build_kv_cache_spec_mappings()
 
     assert worker.kv_cache_specs == [full, sliding]

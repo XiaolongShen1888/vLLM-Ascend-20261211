@@ -440,6 +440,12 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             self.block_table_is_kernel_granular = True
             self.index_page_rank = get_tensor_model_parallel_rank()
             self.block_size = _MSA_INDEX_BLOCK_SIZE
+            span = kv_cache_spec.block_table_block_size or kv_cache_spec.block_size
+            pages_per_rank, remainder = divmod(span, self.block_size * self.index_page_shards)
+            if remainder or not pages_per_rank:
+                raise ValueError(f"Index K block span {span} must be a multiple of 128 x TP")
+            self.index_page_offsets = torch.arange(pages_per_rank, dtype=torch.int32, device=device)
+            self.expanded_index_tables: dict[int, torch.Tensor] = {}
             self.pages_per_stripe = vllm_config.parallel_config.cp_kv_cache_interleave_size // self.block_size
             self.max_decode_reqs = vllm_config.scheduler_config.max_num_seqs
             self.page_table_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -457,6 +463,17 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 else torch.empty_like(self.context_len_buffer)
             )
         self.attn_mask_builder = AttentionMaskBuilder(device) if _USE_ASCENDC_INDEX_SCORE_PREFILL else None
+
+    def _local_index_block_table(self, table: torch.Tensor) -> torch.Tensor:
+        n = self.index_page_offsets.numel()
+        if n == 1:
+            return table
+        rows, cols = table.shape
+        if cols not in self.expanded_index_tables:
+            self.expanded_index_tables[cols] = table.new_empty((max(rows, self.max_decode_reqs), cols, n))
+        pages = self.expanded_index_tables[cols][:rows]
+        torch.add(self.index_page_offsets, table.unsqueeze(-1), alpha=n, out=pages)
+        return pages.flatten(1)
 
     def _local_history_page_buffers(
         self, table: torch.Tensor, seq_lens: torch.Tensor
@@ -482,9 +499,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table = common_attn_metadata.block_table_tensor
-        shared_slots = common_attn_metadata.slot_mapping
+        group_slots = common_attn_metadata.slot_mapping
         sharded = self.index_page_shards > 1
-        slot_mapping = self.index_slot_mapping[: shared_slots.numel()] if sharded else shared_slots
+        if sharded:
+            block_table = self._local_index_block_table(block_table)
+        slot_mapping = self.index_slot_mapping[: group_slots.numel()] if sharded else group_slots
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
@@ -573,7 +592,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                     decode_seq_lens,
                     *local_pages,
                     decode_context_lens,
-                    shared_slots,
+                    group_slots,
                     slot_mapping,
                     decode_query_len,
                     self.index_page_shards,
@@ -611,7 +630,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             )
 
         if sharded and not fused_decode:
-            remap_index_slots(shared_slots, slot_mapping, self.index_page_shards, self.index_page_rank)
+            remap_index_slots(group_slots, slot_mapping, self.index_page_shards, self.index_page_rank)
         return AscendMiniMaxM3IndexerMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
@@ -701,7 +720,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     topk=self.topk_blocks,
                     init_blocks=self.init_blocks,
                     local_blocks=self.local_blocks,
-                    logical_ids_sorted=True,
+                    index_block_table=d.block_table,
                     local_start_loc=d.start_loc,
                 )
             elif _USE_ASCENDC_INDEX_SCORE_DECODE:

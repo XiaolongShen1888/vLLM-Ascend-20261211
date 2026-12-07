@@ -65,7 +65,7 @@ def scheduler():
     obj.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     obj.engine_id = "d"
     obj.pp_size = obj.pcp_size = obj.tp_size = 2
-    obj.dcp_size = 4
+    obj.block_table_dcp_size = obj.dcp_size = 4
     obj.side_channel_host = "127.0.0.1"
     obj.side_channel_port = 0
     obj._metadata_thread = None
@@ -97,18 +97,21 @@ def metaserver(monkeypatch):
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp):
+@pytest.mark.parametrize("split", [False, True])
+def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
     import torch
 
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     block_size = 128 * tp
-    common = dict(block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, dcp_sharded=False)
+    common = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    main = FullAttentionSpec(block_size=block_size, **common)
+    index = AscendSFAIndexerCacheSpec(block_size=block_size * (2 if split else 1), indexer_cp_size=tp, **common)
     scheduler.dcp_size = tp
-    scheduler.group_block_size = [block_size]
-    scheduler.group_unique_specs = [
-        [FullAttentionSpec(**common), AscendSFAIndexerCacheSpec(**common, indexer_cp_size=tp)]
-    ]
+    scheduler.block_table_dcp_size = 1
+    scheduler.group_block_size = [main.block_size, index.block_size] if split else [block_size]
+    scheduler.group_unique_specs = [[main], [index]] if split else [[main, index]]
+    blocks = ([7, 4, 9, 5], [13, 11, 12, 10]) if split else ([7, 4, 9, 5],)
     scheduler.metaserver_client = Mock()
     request = SimpleNamespace(
         request_id="mixed-abcdefghi",
@@ -117,10 +120,10 @@ def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp):
             do_remote_prefill=True, num_computed_tokens=block_size, metaserver="http://proxy/v1/metaserver"
         ),
     )
-    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([7, 4, 9, 5],)), block_size + 72)
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), block_size + 72)
     sent = scheduler.metaserver_client.submit.call_args.args[2]
-    assert sent["remote_block_ids"] == ((7, 4, 9),)
-    assert sent["remote_block_size"] == [block_size]
+    assert sent["remote_block_ids"] == (((7, 4, 9), (13, 11)) if split else ((7, 4, 9),))
+    assert sent["remote_block_size"] == scheduler.group_block_size
     assert sent["remote_dcp_size"] == tp
     assert sent["remote_num_computed_tokens"] == block_size
     assert sent["remote_num_external_tokens"] == block_size + 72
@@ -214,7 +217,7 @@ def test_shared_service_preserves_pull_query_and_completion_protocol():
 @pytest.fixture
 def producer_scheduler(scheduler):
     scheduler.kv_transfer_config.is_kv_producer = True
-    scheduler.dcp_size = 1
+    scheduler.block_table_dcp_size = scheduler.dcp_size = 1
     return scheduler
 
 
@@ -354,7 +357,7 @@ def test_abort_before_dispatch_preserves_routing_without_pinning_blocks(producer
 
 @pytest.mark.parametrize("external_tokens", [0, 16])
 def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, external_tokens, metaserver):
-    scheduler.dcp_size = 1
+    scheduler.block_table_dcp_size = scheduler.dcp_size = 1
     scheduler.set_xfer_handshake_metadata_from_workers(workers())
     entered = [threading.Event(), threading.Event()]
     release = threading.Event()
@@ -473,7 +476,7 @@ def test_metaserver_mamba_blocks_exclude_only_speculative_tail(scheduler, use_re
     scheduler.group_unique_specs[1] = [
         Mock(spec=MambaSpec, num_speculative_blocks=num_speculative_blocks, is_circular=False)
     ]
-    scheduler.dcp_size = 1
+    scheduler.block_table_dcp_size = scheduler.dcp_size = 1
     scheduler._metadata_thread = Mock(error=None)
     messages = []
 

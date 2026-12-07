@@ -75,7 +75,8 @@ def test_sharded_metadata_matches_eager_on_replay(width, stride, shards, rank, s
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)] + [(8, 7), (16, 15)])
-def test_indexer_dcp_group_slots_on_graph_replay(shards, rank):
+@pytest.mark.parametrize("pages_per_rank", [1, 2])
+def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
     from vllm_ascend.models.minimax_m3.minimax_m3 import _scatter_index_cache
     from vllm_ascend.worker.v2.block_table import AscendBlockTables
 
@@ -86,26 +87,32 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank):
     n = len(positions)
     logical_block_size = page * shards
     block_count = (n + logical_block_size - 1) // logical_block_size
-    tables = AscendBlockTables([logical_block_size], 1, n + 2, [block_count], torch.device("npu"))
+    spans, widths = [logical_block_size], [block_count]
+    main_ids = list(range(block_count, 0, -1))
+    groups = [main_ids]
+    if pages_per_rank > 1:
+        spans.append(logical_block_size * pages_per_rank)
+        widths.append((n + spans[-1] - 1) // spans[-1])
+        groups.append(list(range(block_count + 1, block_count + 1 + widths[-1])))
+    tables = AscendBlockTables(spans, 1, n + 2, widths, torch.device("npu"))
     req = torch.tensor([0], dtype=torch.int32, device="npu")
     qsl = torch.tensor([0, n], dtype=torch.int32, device="npu")
     pos = positions.npu()
     values = torch.arange(n * page).remainder(251).view(n, page).bfloat16()
     writes = values.npu()
-    cache = torch.full((28, page, page), -5, device="npu", dtype=writes.dtype)
-    block_ids = list(range(block_count, 0, -1))
+    cache = torch.full(((max(groups[-1]) + 1) * pages_per_rank, page, page), -5, device="npu", dtype=writes.dtype)
     local_slots = torch.empty(n + 2, device="npu", dtype=torch.int64)
 
     def update():
-        tables.append_block_ids(0, (block_ids,), True)
+        tables.append_block_ids(0, tuple(groups), True)
         tables.apply_staged_writes()
 
     def forward():
-        (bt,) = tables.gather_block_tables(req, 1)
+        bt = tables.gather_block_tables(req, 1)
         slots = tables.compute_slot_mappings(req, qsl, pos, n + 2)
-        remap_index_slots(slots[0], local_slots, shards, rank)
+        remap_index_slots(slots[-1], local_slots, shards, rank)
         _scatter_index_cache(cache, writes, local_slots[:n])
-        return bt, slots[0]
+        return bt[-1], slots[0]
 
     update()
     forward()
@@ -116,15 +123,18 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank):
     ptrs = [x.data_ptr() for x in buffers]
     assert len(set(ptrs)) == len(ptrs)
     for _ in range(3):
-        block_ids.reverse()
+        for ids in groups:
+            ids.reverse()
         update()
         cache.fill_(-5)
         graph.replay()
-        assert manager_table[0, : len(block_ids)].tolist() == block_ids
+        assert manager_table[0, : len(groups[-1])].tolist() == groups[-1]
         logical, offset = positions // page, positions % page
-        ids = torch.tensor(block_ids)[logical // shards]
+        ids = torch.tensor(main_ids)[logical // shards]
         expected_main = (ids * shards + logical % shards) * page + offset
-        expected_index = torch.where(logical % shards == rank, ids * page + offset, -1)
+        idx = torch.tensor(groups[-1])[positions // spans[-1]]
+        local_page = idx * pages_per_rank + logical // shards % pages_per_rank
+        expected_index = torch.where(logical % shards == rank, local_page * page + offset, -1)
         torch.testing.assert_close(slots[:n].cpu(), expected_main.to(torch.int32))
         torch.testing.assert_close(local_slots[:n].cpu(), expected_index)
         assert (slots[n:] == -1).all() and (local_slots[n:] == -1).all()
@@ -134,7 +144,7 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank):
         assert torch.equal(cache.cpu(), expected)
         live_tables = tables.gather_block_tables(req, 1)
         live_slots = tables.slot_mappings
-        assert [x.data_ptr() for x in (*live_tables, live_slots[0], local_slots, cache)] == ptrs
+        assert [x.data_ptr() for x in (live_tables[-1], live_slots[0], local_slots, cache)] == ptrs
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
@@ -241,7 +251,7 @@ def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed
         topk=topk,
         init_blocks=init,
         local_blocks=local,
-        logical_ids_sorted=True,
+        index_block_table=table.npu(),
     )
     assert calls == [topk]
     indices, counts = indices.cpu(), counts.cpu()

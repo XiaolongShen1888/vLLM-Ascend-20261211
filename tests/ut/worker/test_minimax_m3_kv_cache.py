@@ -129,7 +129,7 @@ def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
     assert set(group.layer_names) == {"main", "draft", "main.index_cache"}
     index_page_bytes = 128 * 128 * torch.bfloat16.itemsize
     layouts = get_group_layer_layouts(group)
-    assert all(s.block_size == 128 * tp and not s.dcp_sharded for s in layouts.values())
+    assert all(s.block_size == 128 * tp and s.dcp_sharded for s in layouts.values())
     assert {name: spec.page_size_bytes for name, spec in layouts.items()} == {
         "main": 2 * tp * index_page_bytes,
         "draft": 2 * tp * index_page_bytes,
@@ -159,21 +159,26 @@ def test_minimax_hybrid_preserves_draft_window(tp, monkeypatch):
     groups = _minimax_groups(config, tp)
     (target,) = [g for g in groups if "main" in g.layer_names]
     (draft,) = [g for g in groups if "draft" in g.layer_names]
-    assert draft is not target and "main.index_cache" in target.layer_names
+    assert draft is not target
+    assert get_group_layer_layouts(target)["main"].block_size == 128
     if not vllm_version_is("0.34.0"):
         assert issubclass(target.manager_cls, FullAttentionManager)
         assert issubclass(draft.manager_cls, SlidingWindowManager)
     draft_spec = get_group_layer_layouts(draft)["draft"]
-    assert draft_spec.sliding_window == 128
+    assert draft_spec.sliding_window == 128 and draft_spec.block_size == 128
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_minimax_rejects_split_target_tables(tp):
+def test_minimax_uses_native_split_target_tables(tp):
     config = _config(tp, 131073)
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
-    with pytest.raises(ValueError, match="--disable-hybrid-kv-cache-manager"):
-        _minimax_groups(config, tp)
+    groups = _minimax_groups(config, tp)
+    main, index = [next(g for g in groups if name in g.layer_names) for name in ("main", "main.index_cache")]
+    assert main is not index
+    spec = get_group_layer_layouts(index)["main.index_cache"]
+    assert spec.local_block_size > 128
+    assert spec.local_block_size * tp == spec.block_size
 
 
 @pytest.mark.parametrize("tp", [2, 4])

@@ -23,15 +23,17 @@
 
 ## Indexer decode context parallelism
 
-Main KV and Index K share the scheduler's logical block table. Each block covers
-`128 × TP` tokens and maps to TP main KV pages and one local Index K page per rank.
+Each layer uses the table and token slots of its native cache group. An Index K
+group with a final token span `S` has `n = S / (128 × TP)` local pages per block
+on each rank. For `n=1` the Indexer reads the group table directly. Otherwise
+block `b` expands to pages `b*n+j` in ascending order for Prefill and Decode.
 Every rank loads the full Index Q projection weights. With interleave `I = 128`,
 the Index K cache page containing position `t` belongs to rank `(t // I) % TP`.
 The slot remapping kernel emits the local write slot on the owner and `-1` for
 padding or a nonowner.
 
 `build_local_index_pages(table, seq_lens, pages, logical, lengths, shards, rank, stripe)`
-reads the shared logical block IDs directly as local Index K page IDs. Each local column `c` corresponds to global
+reads the local Index K page IDs. Each local column `c` corresponds to global
 sparse page `((c // stripe) * shards + rank) * stripe + c % stripe`, where `stripe = I // 128`.
 It compacts complete nonnegative history pages in order into preallocated scoring buffers,
 with padding values zero for physical pages and `-1` for logical IDs.
@@ -51,12 +53,15 @@ lies at or before its first query's forced current page. When a query has `F` fo
 at most `F` of the `topk` native results still supplies the `topk - F` budget,
 or all eligible pages when fewer exist.
 
-Sharded Decode requires native TopK indices and FP32 scores. Unsupported query lengths, TopK sizes or operator outputs raise an error.
+When fusion cannot supply scores or its query/forced-page limits are exceeded,
+the installed CANN score operator or device Triton scorer scores each rank's
+own pages up to each query's causal end. This includes unforced partial pages.
+Each rank applies initial and local score priorities before candidate selection.
 
 After TP AllGather, `merge_index_candidates` merges the candidates for the
 local main KV heads, restores the configured initial and recent pages once per
 query, and emits ascending IDs, valid counts and trailing `-1` padding.
-The current page must be part of the forced local window. For four index heads
+For four index heads
 and K=16, each destination head merges 32 candidates at TP2 or 64 at TP4.
 One kernel orders candidates by score and logical ID, restores forced pages
 and emits the ID-sorted output and counts for the rank's main KV heads.
