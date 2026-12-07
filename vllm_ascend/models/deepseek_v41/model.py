@@ -24,6 +24,7 @@ from transformers import PretrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
+    get_dcp_group,
     get_engram_dp_size,
     get_ep_group,
     get_pp_group,
@@ -70,7 +71,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import DSV41_ENCODER_ONLY_BOUNDARY_LAYER, get_ascend_config
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
@@ -1123,9 +1124,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         ).squeeze(0)
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
-        """Project the attention input and write this layer's cache only."""
-        assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
-        del positions, input_ids
+        """Write this layer's cache and return the projected attention input."""
+        assert self.prefill_context_parallel_size == 1
+        del input_ids
         x, _, _, _ = self.hc_pre(
             hidden_states,
             self.hc_attn_fn,
@@ -1134,7 +1135,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             pre_mix,
         )
         x = self.input_layernorm(x)
+        if self.use_sequence_parallel:
+            # Cache slot mappings still cover all token rows in the batch.
+            x = sp_all_gather(x)[: positions.shape[0]]
         self.self_attn.write_kv(x)
+        return x
 
     def forward(
         self,
@@ -1952,6 +1957,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
         return result
 
+    def _validate_encoder_only_prefill_runtime(self, pp_size: int) -> None:
+        if (
+            pp_size != 1
+            or self.start_layer != 0
+            or self.end_layer != self.config.num_hidden_layers
+            or get_dcp_group().world_size != 1
+            or self.layers[DSV41_ENCODER_ONLY_BOUNDARY_LAYER].prefill_context_parallel_size != 1
+        ):
+            raise ValueError("Encoder-only prefill requires PP=PCP=DCP=1.")
+        if is_forward_context_available() and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            raise ValueError("Encoder-only prefill requires eager execution.")
+
     def forward(
         self,
         input_ids,
@@ -1964,9 +1981,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         engram_graph_events=False,
         lookback_token_ids=None,
         engram_mask_ready_event=None,
+        *,
+        encoder_only_prefill: bool = False,
     ):
+        """Run the backbone, or return the boundary attention input for a cache-only caller to discard."""
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         pp_group = get_pp_group()
+        if encoder_only_prefill:
+            self._validate_encoder_only_prefill_runtime(pp_group.world_size)
         full_num_tokens = positions.shape[0]
         if pp_group.is_first_rank:
             hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
@@ -2017,7 +2039,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             pre_mix[:, 0] = 1.0
         last_layer = None
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        aux_layers = () if encoder_only_prefill else self.aux_hidden_state_layers
+        layer_end = DSV41_ENCODER_ONLY_BOUNDARY_LAYER if encoder_only_prefill else self.end_layer
+        for layer in islice(self.layers, self.start_layer, layer_end):
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
                 assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
@@ -2039,7 +2063,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             last_layer = layer
             # Checkpoint IDs are zero-based. Capture the residual entering
             # the selected layer, before its Engram and attention updates.
-            if layer.layer_idx in self.aux_hidden_state_layers:
+            if layer.layer_idx in aux_layers:
                 aux_hidden_state = hidden_states.mean(dim=1)
                 if use_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
@@ -2072,6 +2096,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     self.engram_rotation if self.engram_rotated else None,
                 )
             hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
+        if encoder_only_prefill:
+            return self.layers[layer_end].write_kv(hidden_states, pre_mix, positions, input_ids)
         if not pp_group.is_last_rank:
             if use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
@@ -2261,8 +2287,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         engram_mask_ready_event=None,
         engram_query_start_loc=None,
         engram_valid_token_count=None,
+        *,
+        encoder_only_prefill: bool = False,
     ):
         if engram_query_start_loc is not None:
+            if encoder_only_prefill:
+                raise ValueError("Encoder-only prefill requires eager execution.")
             with self.model.captured_engram_inputs(
                 input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
             ) as graph_inputs:
@@ -2285,6 +2315,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             engram_graph_events=engram_graph_events,
             lookback_token_ids=lookback_token_ids,
             engram_mask_ready_event=engram_mask_ready_event,
+            encoder_only_prefill=encoder_only_prefill,
         )
 
     @property

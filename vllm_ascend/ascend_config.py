@@ -39,6 +39,8 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import valida
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+DSV41_ENCODER_ONLY_BOUNDARY_LAYER = 20
+
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
 
@@ -63,6 +65,37 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         return TypeAdapter(bool).validate_python(value)
     except ValueError as exc:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
+
+
+def uses_dsv41_encoder_only_handoff(vllm_config: VllmConfig) -> bool:
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    enabled = additional_config.get("dsv41_encoder_only_prefill", False)
+    if isinstance(enabled, bool):
+        return enabled
+    return validate_additional_config_bool(enabled, "additional_config.dsv41_encoder_only_prefill")
+
+
+def is_dsv41_encoder_only_prefill(vllm_config: VllmConfig) -> bool:
+    if not uses_dsv41_encoder_only_handoff(vllm_config):
+        return False
+    transfer = vllm_config.kv_transfer_config
+    return transfer is not None and transfer.kv_role == "kv_producer"
+
+
+def validate_dsv41_encoder_only_topology(config: Any) -> None:
+    """Validate the model configuration for the fixed encoder-only boundary."""
+    kv_sources = getattr(config, "kv_source_layer_ids", ()) or ()
+    index_sources = getattr(config, "index_source_layer_ids", ()) or ()
+    if (
+        getattr(config, "num_hidden_layers", None) != 40
+        or max(kv_sources, default=-1) != DSV41_ENCODER_ONLY_BOUNDARY_LAYER
+        or not set(kv_sources).issubset(index_sources)
+        or DSV41_ENCODER_ONLY_BOUNDARY_LAYER in (getattr(config, "engram_layer_ids", ()) or ())
+    ):
+        raise ValueError(
+            "Encoder-only prefill requires the V4.1 Flash Main-KV/Indexer-K boundary "
+            f"at L{DSV41_ENCODER_ONLY_BOUNDARY_LAYER}."
+        )
 
 
 @config(config=ConfigDict(frozen=True))
@@ -682,6 +715,7 @@ class AscendConfig:
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
+    dsv41_encoder_only_prefill: bool = False
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
