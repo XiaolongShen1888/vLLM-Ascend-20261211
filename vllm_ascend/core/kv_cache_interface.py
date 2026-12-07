@@ -410,12 +410,8 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         return self.real_page_size_bytes
 
     @property
-    def local_block_size(self) -> int:
-        return self.block_size // self.indexer_cp_size
-
-    @property
     def real_page_size_bytes(self) -> int:
-        num_heads_per_page = self.local_block_size * self.num_kv_heads
+        num_heads_per_page = (self.block_size // self.indexer_cp_size) * self.num_kv_heads
         return num_heads_per_page * self.state_content_size_bytes
 
     @classmethod

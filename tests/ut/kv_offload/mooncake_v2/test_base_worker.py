@@ -11,6 +11,7 @@ import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -94,6 +95,39 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     assert worker.kv_cache_specs == [full, sliding]
     assert worker.layer_name_to_group_index == {"layer.0": 0, "layer.1": 0}
     assert worker.layer_name_to_spec_index == {"layer.0": 0, "layer.1": 1}
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("pages_per_rank", [1, 2])
+def test_indexer_transfer_copy_keeps_scheduler_span(monkeypatch, tp, enabled, pages_per_rank):
+    shards = tp if enabled else 1
+    logical_span = 128 * shards * pages_per_rank
+    index = AscendSFAIndexerCacheSpec(
+        block_size=logical_span,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        indexer_cp_size=shards,
+    )
+    main = make_full_spec(block_size=logical_span)
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace()
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["main"], kv_cache_spec=main),
+            KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=index),
+        ]
+    )
+    monkeypatch.setattr(base_worker, "get_minimax_indexer_cp_size", lambda _: shards)
+
+    worker._build_kv_cache_spec_mappings()
+
+    transferred = worker.kv_cache_specs[worker.layer_name_to_spec_index["index"]]
+    assert index.block_size == logical_span and index.indexer_cp_size == shards
+    assert transferred.block_size == 128 * pages_per_rank and transferred.indexer_cp_size == 1
+    assert index.page_size_bytes == transferred.page_size_bytes == 128 * pages_per_rank * 128 * 2
+    assert worker.kv_cache_specs[worker.layer_name_to_spec_index["main"]].block_size == logical_span
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])

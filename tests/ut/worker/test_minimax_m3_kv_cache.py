@@ -28,7 +28,7 @@ if not vllm_version_is("0.34.0"):
 
 @pytest.mark.parametrize(
     ("scheduler_block_size", "indexer_cp_size", "expected_pages"),
-    [(128, 1, 2), (256, 1, 4), (512, 1, 8), (256, 2, 2), (512, 4, 2)],
+    [(128, 1, 2), (256, 1, 4), (512, 1, 8), (256, 2, 2), (512, 4, 2), (512, 2, 4), (1024, 4, 4)],
 )
 @pytest.mark.parametrize("scale_dim", [0, 1])
 def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
@@ -62,6 +62,10 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     if scale_dim:
         scales = torch.arange(2 * local_block_size, dtype=torch.float32)
         raw.append(scales.view(torch.uint8))
+    expected_page_bytes = expected_pages // 2 * 128 * (128 * torch.bfloat16.itemsize + scale_dim * 4)
+    assert spec.block_size == scheduler_block_size
+    assert spec.page_size_bytes == expected_page_bytes
+    assert sum(t.numel() for t in raw) == 2 * expected_page_bytes
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
 
     cache = attn_utils._reshape_kv_cache_v2([group], {name: tuple(raw)}, "auto", [128], {}, kv_cache_config=config)[
@@ -82,11 +86,12 @@ def _minimax_groups(config, tp):
     attention = SimpleNamespace(
         num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto"
     )
+    shards = tp if config.attention_config.indexer_decode_cp else 1
     specs = {
         "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
         "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
         "main.index_cache": AscendSFAIndexerCacheSpec(
-            block_size=128 * tp, indexer_cp_size=tp, max_tp_shards=tp, **args
+            block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args
         ),
     }
     if not vllm_version_is("0.34.0"):
@@ -125,17 +130,20 @@ def _config(tp, max_len):
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_minimax_dcp_physical_page_budget(tp, enabled, monkeypatch):
     config = _config(tp, 131073)
+    config.attention_config.indexer_decode_cp = enabled
+    shards = tp if enabled else 1
     groups = _minimax_groups(config, tp)
     (group,) = groups
     assert set(group.layer_names) == {"main", "draft", "main.index_cache"}
     index_page_bytes = 128 * 128 * torch.bfloat16.itemsize
     layouts = get_group_layer_layouts(group)
-    assert all(s.block_size == 128 * tp and s.dcp_sharded for s in layouts.values())
+    assert all(s.block_size == 128 * shards and s.dcp_sharded for s in layouts.values())
     assert {name: spec.page_size_bytes for name, spec in layouts.items()} == {
-        "main": 2 * tp * index_page_bytes,
-        "draft": 2 * tp * index_page_bytes,
+        "main": 2 * shards * index_page_bytes,
+        "draft": 2 * shards * index_page_bytes,
         "main.index_cache": index_page_bytes,
     }
     built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
@@ -143,7 +151,7 @@ def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
     assert scheduler_cache.num_blocks == built.num_blocks == 5
     # EngineCore sets the global block size from the finalized scheduler groups.
     config.cache_config.block_size = min(spec.block_size for spec in layouts.values())
-    assert resolve_kv_cache_block_sizes(scheduler_cache, config) == (128 * tp, 128 * tp)
+    assert resolve_kv_cache_block_sizes(scheduler_cache, config) == (128 * shards, 128 * shards)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
     raw = attn_utils._allocate_kv_cache(built, {}, torch.device("meta"))
@@ -186,16 +194,28 @@ def test_minimax_hybrid_preserves_draft_window(tp, monkeypatch):
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_minimax_uses_native_split_target_tables(tp):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_minimax_uses_native_split_target_tables(tp, enabled, monkeypatch):
     config = _config(tp, 131073)
+    config.attention_config.indexer_decode_cp = enabled
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
     groups = _minimax_groups(config, tp)
     main, index = [next(g for g in groups if name in g.layer_names) for name in ("main", "main.index_cache")]
     assert main is not index
-    spec = get_group_layer_layouts(index)["main.index_cache"]
-    assert spec.local_block_size > 128
-    assert spec.local_block_size * tp == spec.block_size
+    main_spec = get_group_layer_layouts(main)["main"]
+    index_spec = get_group_layer_layouts(index)["main.index_cache"]
+    expected_page_bytes = 2 * 128 * 128 * torch.bfloat16.itemsize
+    assert main_spec.block_size == 128
+    assert index_spec.block_size == 256 * (tp if enabled else 1)
+    assert main_spec.page_size_bytes == index_spec.page_size_bytes == expected_page_bytes
+    built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
+    raw = attn_utils._allocate_kv_cache(built, {}, torch.device("meta"))
+    for name in ("main", "main.index_cache"):
+        tensors = raw[name] if isinstance(raw[name], (tuple, list)) else (raw[name],)
+        assert sum(t.untyped_storage().nbytes() for t in tensors) == 5 * expected_page_bytes
 
 
 @pytest.mark.parametrize("tp", [2, 4])

@@ -427,7 +427,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     # Transfer uses rank-local token spans. The scheduler still
                     # clips each group table by its full logical block size.
                     layer_spec = replace(
-                        layer_spec, block_size=layer_spec.local_block_size, indexer_cp_size=1, dcp_sharded=True
+                        layer_spec,
+                        block_size=layer_spec.block_size // layer_spec.indexer_cp_size,
+                        indexer_cp_size=1,
+                        dcp_sharded=True,
                     )
                 elif indexer_cp > 1:
                     layer_spec = replace(layer_spec, dcp_sharded=False)
