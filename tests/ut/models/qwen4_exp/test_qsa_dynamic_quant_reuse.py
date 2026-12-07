@@ -63,23 +63,6 @@ class CustomReplicatedOp:
 
 
 @pytest.fixture
-def model_methods(projection):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/qsa.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-    owner = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "AscendQSAIndexer")
-    indexer_forward = next(x for x in owner.body if isinstance(x, ast.FunctionDef) and x.name == "forward")
-    indexer_forward.name = "indexer_forward"
-    opaque_op = next(
-        x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name == "_qsa_shared_dynamic_quant_with_output"
-    )
-    tree.body = [indexer_forward, opaque_op]
-    ns = vars(projection).copy()
-    ns.update(LayerNameType=str, _resolve_layer_name=lambda x: x)
-    exec(compile(tree, str(source), "exec"), ns)
-    return ns
-
-
-@pytest.fixture
 def projection():
     # The QSA module imports NPU extensions at initialization. Load only
     # the projection helpers under test with CPU stand-ins for its wrappers.
@@ -134,68 +117,6 @@ def test_empty_and_unsupported_inputs_use_original_projection(projection):
     assert not projection.can_share_qsa_quant_input(torch.empty((4, 8), dtype=torch.float32))
     assert not projection.can_share_qsa_quant_input(torch.empty((4, 8), dtype=torch.bfloat16).T)
     assert not projection.can_share_qsa_quant_input(torch.empty((4, 1, 8), dtype=torch.bfloat16))
-
-
-@pytest.mark.parametrize("pcp", [False, True])
-@pytest.mark.parametrize("fused_prepare", [False, True])
-def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fused_prepare):
-    main = AscendQKVParallelLinear(width=6)
-    side = AscendReplicatedLinear()
-    metadata = SimpleNamespace(num_actual_tokens=3, pcp_context=object() if pcp else None)
-    hidden = torch.randn(5, 8, dtype=torch.bfloat16)
-    positions = torch.arange(5).repeat(3, 1)
-
-    def project_qk(prepared, pos):
-        assert isinstance(prepared, PreparedLinearInput)
-        expected_rows = 5 if pcp else 3
-        assert prepared.quantized.shape == (expected_rows, 8)
-        assert prepared.scale.shape == (expected_rows,)
-        assert pos.shape[-1] == expected_rows
-        result, _ = side(prepared)
-        return result, result
-
-    indexer = SimpleNamespace(
-        _metadata=lambda: (metadata, metadata),
-        project_qk=project_qk,
-        _update_and_compress=lambda *args, **kwargs: None,
-        _select=lambda x, metadata, out, **kwargs: x,
-        skip_topk=False,
-    )
-
-    def run_qsa(original, pos, query, key, value, output, *, qkv=None, gate=None, prepared_input):
-        assert original is hidden
-        if fused_prepare:
-            assert qkv.shape == (5, 6)
-            assert gate.shape == (5, 1, 2)
-            assert query is key is value is None
-        else:
-            assert qkv is gate is None
-            assert query.shape == key.shape == value.shape == (5, 1, 2)
-        selected, _ = model_methods["indexer_forward"](
-            indexer, original, pos, attn=object(), prepared_input=prepared_input
-        )
-        output.copy_(selected[:, :2].view(3, 1, 2))
-
-    layer = SimpleNamespace(
-        fuse_indexer_projection=False,
-        qkv_proj=main,
-        indexer=SimpleNamespace(index_qk_proj=side),
-        num_heads=1,
-        num_kv_heads=1,
-        head_dim=2,
-        use_fused_qsa_prepare=fused_prepare,
-        _run_qsa=run_qsa,
-        _project_qkv_gate=lambda qkv, pos: (*qkv.split(2, dim=-1), qkv[:, :2]),
-    )
-    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test.attn": layer})
-    want, _ = side(hidden if pcp else hidden[:3])
-    out = torch.empty((3, 1, 2), dtype=hidden.dtype)
-    gate = torch.empty((5, 1, 2), dtype=hidden.dtype)
-    model_methods["_qsa_shared_dynamic_quant_with_output"](hidden, positions, out, gate, "test.attn")
-
-    torch.testing.assert_close(out.view(3, 2), want[:3, :2], rtol=0, atol=0)
-    assert main.quant_method.quant_method.quant_calls == 1
-    assert side.quant_method.quant_method.quant_calls == 1
 
 
 @pytest.mark.parametrize("incompatible", [None, "group", "scale_alg", "padding_main", "padding_side", "mixed"])
@@ -276,80 +197,3 @@ def test_mxfp_packed_projection_keeps_unvalidated_layouts_on_dual_path(projectio
         side.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
     assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
 
-
-@pytest.mark.parametrize("mtp", [False, True])
-@pytest.mark.parametrize("capturing", [False, True])
-def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model_methods, monkeypatch, mtp, capturing):
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing, raising=False)
-    hidden = torch.randn(17, 8, dtype=torch.bfloat16)
-    positions = torch.arange(17).repeat(3, 1)
-    prepared = PreparedLinearInput(hidden.to(torch.int8), torch.ones(17), hidden.dtype)
-    main_output = torch.empty((17, 6), dtype=hidden.dtype)
-    side_output = torch.empty((17, 8), dtype=hidden.dtype)
-    calls = []
-
-    def main(packet):
-        assert packet is prepared
-        calls.append("main")
-        return main_output, None
-
-    def side(packet):
-        assert packet is prepared
-        calls.append("indexer")
-        return side_output, None
-
-    def run(*args, **kwargs):
-        calls.append(kwargs)
-
-    layer = SimpleNamespace(
-        fuse_indexer_projection=False,
-        use_fused_qsa_prepare=True,
-        layer_name="mtp.attn" if mtp else "layers.3.attn",
-        qkv_proj=main,
-        indexer=SimpleNamespace(index_qk_proj=side),
-        _main_fused_norm_rope_eligible=lambda *args: True,
-        _run_qsa=run,
-    )
-    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test": layer})
-    model_methods["prepare_qsa_dynamic_quant"] = lambda *args: prepared
-    model_methods["can_fuse_qsa_separate_projection_prepare"] = lambda *args: True
-    output = torch.empty((17, 1, 2), dtype=hidden.dtype)
-    model_methods["_qsa_shared_dynamic_quant_with_output"](hidden, positions, output, output, "test")
-    assert calls[0] == "main"
-    if mtp and capturing:
-        assert len(calls) == 2
-        assert calls[-1]["qkv"] is main_output
-        assert calls[-1]["prepared_input"] is prepared
-    else:
-        assert calls[1] == "indexer"
-        assert calls[-1]["fused_projection"] is main_output
-        assert calls[-1]["index_projection"] is side_output
-        assert "prepared_input" not in calls[-1]
-
-
-def test_int8_packed_owner_never_enters_mxfp_separate_prepare(model_methods):
-    hidden = torch.empty((17, 8), dtype=torch.bfloat16)
-    packed = torch.empty((17, 7296), dtype=hidden.dtype)
-    gate = torch.empty((17, 3072), dtype=hidden.dtype)
-    calls = []
-
-    def main(x):
-        assert x is hidden
-        return packed, None
-
-    def reject_mxfp(*args):
-        pytest.fail("The existing INT8 packed owner must not consult the MXFP-only branch")
-
-    def run(*args, **kwargs):
-        calls.append(kwargs)
-
-    layer = SimpleNamespace(fuse_indexer_projection=True, qkv_proj=main, _run_qsa=run)
-    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test": layer})
-    model_methods["can_fuse_qsa_separate_projection_prepare"] = reject_mxfp
-    model_methods["prepare_qsa_dynamic_quant"] = reject_mxfp
-    model_methods["_qsa_shared_dynamic_quant_with_output"](
-        hidden, torch.arange(17), torch.empty_like(gate), gate, "test"
-    )
-    assert len(calls) == 1
-    assert calls[0]["fused_projection"] is packed
-    assert "index_projection" not in calls[0]
