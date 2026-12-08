@@ -27,7 +27,7 @@ def encoder_only_model(monkeypatch):
     pp = SimpleNamespace(world_size=1, is_first_rank=True, is_last_rank=True)
     tp = SimpleNamespace(world_size=1)
     dcp = SimpleNamespace(world_size=1)
-    context = SimpleNamespace(cudagraph_runtime_mode=model_mod.CUDAGraphMode.NONE)
+    context = SimpleNamespace(cudagraph_runtime_mode=model_mod.CUDAGraphMode.NONE, attn_metadata={})
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: pp)
     monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: tp.world_size)
     monkeypatch.setattr(model_mod, "get_dcp_group", lambda: dcp)
@@ -44,9 +44,12 @@ def encoder_only_model(monkeypatch):
             super().__init__()
             self.layer_idx = index
 
+        def prepare_kv_input(self, hidden, pre_mix, positions):
+            return hidden[:, 0] + pre_mix[:, :1]
+
         def write_kv(self, hidden, pre_mix, positions, input_ids):
             calls.append("write_kv")
-            projected = hidden[:, 0] + pre_mix[:, :1]
+            projected = self.prepare_kv_input(hidden, pre_mix, positions)
             writes.append((projected, positions, input_ids))
             return projected
 
@@ -121,6 +124,33 @@ def test_encoder_only_writes_same_boundary_input_for_every_chunk_row(encoder_onl
     assert written_positions is positions
     assert written_tokens is tokens
     assert backbone.norm.call_count == 1
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_truncated_producer_forward_uses_boundary_with_or_without_kv_metadata(encoder_only_model, profile):
+    fixture = encoder_only_model
+    backbone = fixture.model.model
+    backbone._encoder_only_prefill = True
+    backbone.end_layer = 21
+    backbone.layers = backbone.layers[: backbone.end_layer]
+    if profile:
+        fixture.context.attn_metadata = None
+
+    result = fixture.model(
+        input_ids=torch.tensor([4, 12, 8]),
+        positions=torch.arange(127, 130),
+        inputs_embeds=torch.arange(9, dtype=torch.float32).view(3, 3),
+        engram_lookups={},
+        engram_mask=torch.empty(0, dtype=torch.bool),
+    )
+
+    expected_calls = list(range(20))
+    if not profile:
+        expected_calls.append("write_kv")
+        assert fixture.writes[0][0] is result
+    assert fixture.calls == expected_calls
+    assert result.shape == (3, 3)
+    backbone.norm.assert_not_called()
 
 
 def test_encoder_only_prefill_runtime_accepts_sequence_parallelism(encoder_only_model):

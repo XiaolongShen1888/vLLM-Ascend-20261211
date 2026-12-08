@@ -839,12 +839,12 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
 
 
 @pytest.mark.parametrize(
-    ("dummy_run", "skip_attn", "is_profile", "expect_encoder_only"),
-    [(False, False, False, True), (True, False, False, True), (True, True, False, False), (True, False, True, False)],
+    ("dummy_run", "skip_attn", "is_profile"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
     ids=["live", "idle-dp-rank", "no-attention", "memory-profile"],
 )
-def test_cache_only_runner_sets_model_input_for_live_and_idle_dp(
-    dummy_run, skip_attn, is_profile, expect_encoder_only, stub_dp_skip_gate
+def test_cache_only_runner_sets_model_input_for_real_and_dummy_runs(
+    dummy_run, skip_attn, is_profile, stub_dp_skip_gate
 ):
     runner = _make_dump_runner(Mock(spec=["start", "step"]))
     runner._encoder_only_prefill = True
@@ -857,7 +857,7 @@ def test_cache_only_runner_sets_model_input_for_live_and_idle_dp(
 
     def execute_model(*args, **kwargs):
         inputs = model_state.prepare_inputs(None, None)
-        assert inputs == ({"encoder_only_prefill": True} if expect_encoder_only else {})
+        assert inputs == {"encoder_only_prefill": True}
 
     with patch.object(GPUModelRunner, "execute_model", side_effect=execute_model):
         runner.execute_model(

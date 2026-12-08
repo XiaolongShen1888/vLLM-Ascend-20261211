@@ -57,6 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -96,6 +97,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "DeepSeek V4.1 cache-only handoff requires direct Mooncake V2 pull and SWA bounded replay."
             )
+
 
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self.kv_cache_config = kv_cache_config
@@ -285,6 +287,16 @@ class MooncakePullConnector(MooncakeBaseConnector):
         if _uses_memfabric(transfer):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+
+    def shutdown(self) -> None:
+        if (
+            self.connector_worker is not None
+            and self.kv_transfer_config.is_kv_producer
+            and not _uses_memfabric(self.kv_transfer_config)
+        ):
+            # Release the producer's device registrations before the worker frees its KV cache.
+            global_te.unregister_buffer()
+        super().shutdown()
 
 
 class MooncakePushConnector(MooncakeBaseConnector):

@@ -953,10 +953,8 @@ class NPUModelRunner(GPUModelRunner):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 if cache_only:
-                    # Idle DP ranks join the live P ranks' MoE collectives.
-                    # Keep full forwards for isolated memory profiling and
-                    # dummy runs without attention metadata.
-                    self.model_state.encoder_only_prefill = not (dummy_run and (is_profile or skip_attn_for_dummy_run))
+                    # Profile and idle DP ranks use the same MoE layers as live P ranks.
+                    self.model_state.encoder_only_prefill = True
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -1030,6 +1028,10 @@ class NPUModelRunner(GPUModelRunner):
         )
 
     @torch.inference_mode()
+    def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        if not getattr(self, "_encoder_only_prefill", False):
+            super()._dummy_sampler_run(hidden_states)
+
     def profile_run(self, randomize_inputs: bool = False) -> None:
         """Override GPUModelRunner.profile_run for Ascend NPUs.
         When running moe models, we need an extra dummy run with mc2_tokens_capacity tokens to reserve
