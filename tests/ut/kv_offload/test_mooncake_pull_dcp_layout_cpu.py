@@ -29,7 +29,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
 
 
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
-    pass
+    indexer_cp_size = 1
 
 
 class MambaSpec(SimpleNamespace):
@@ -55,6 +55,15 @@ def load_class(filename, name, methods, dependencies=None):
     )
     exec(compile(ast.fix_missing_locations(module), str(SOURCE / filename), "exec"), scope)
     return scope[name]
+
+
+def load_spec_dcp_helper():
+    path = SOURCE / "utils.py"
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "get_spec_dcp_size")
+    scope = dict(globals())
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    return scope[node.name]
 
 
 def test_handshake_merge_preserves_layout_by_layer_and_rejects_rank_mismatch():
@@ -116,7 +125,10 @@ def worker():
             "_expand_block_ids",
             "_select_remote_tp_rank",
         },
-        dependencies={"worker_rank_to_dcp_rank": single_pcp_dcp_rank},
+        dependencies={
+            "worker_rank_to_dcp_rank": single_pcp_dcp_rank,
+            "get_spec_dcp_size": load_spec_dcp_helper(),
+        },
     )
     worker = cls()
     worker.tp_size = 4
@@ -124,6 +136,7 @@ def worker():
     worker.pcp_size = 1
     worker.pcp_rank = 0
     worker.dcp_size = 2
+    worker.spec_dcp_size = 2
     worker.dcp_rank = 0
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     return worker
@@ -193,7 +206,7 @@ def test_routing_and_block_mapping_follow_layout(
 def test_scheduler_prompt_blocks_follow_layout(sharded, expected):
     cls = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})
     scheduler = cls()
-    scheduler.block_table_dcp_size = 2
+    scheduler.spec_dcp_size = 2
     scheduler.group_unique_specs = [[FullAttentionSpec(dcp_sharded=sharded)]]
     scheduler.group_block_size = [16]
     assert scheduler._get_transfer_block_ids(([0, 1, 2, 3, 4],), 64) == (expected,)

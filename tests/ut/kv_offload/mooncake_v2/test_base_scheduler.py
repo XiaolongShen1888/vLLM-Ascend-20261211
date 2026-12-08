@@ -193,7 +193,7 @@ def test_base_scheduler_expands_unique_uniform_specs_in_layer_order() -> None:
 def test_base_scheduler_transfer_blocks_handles_empty_and_state_without_speculation() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 1
-    scheduler.block_table_dcp_size = 1
+    scheduler.spec_dcp_size = 1
     scheduler.num_speculative_tokens = 0
     scheduler.group_block_size = [16]
     scheduler.group_unique_specs = [[make_mamba_spec()]]
@@ -205,7 +205,7 @@ def test_base_scheduler_transfer_blocks_handles_empty_and_state_without_speculat
 def test_base_scheduler_keeps_recoverssm_checkpoint_and_trims_native_scratch_blocks() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 1
-    scheduler.block_table_dcp_size = 1
+    scheduler.spec_dcp_size = 1
     scheduler.num_speculative_tokens = 5
     scheduler.group_block_size = [16, 16]
     scheduler.group_unique_specs = [[make_mamba_spec()], [replace(make_mamba_spec(), num_speculative_blocks=5)]]
@@ -216,7 +216,7 @@ def test_base_scheduler_keeps_recoverssm_checkpoint_and_trims_native_scratch_blo
 def test_base_scheduler_pcp_does_not_shard_attention_blocks() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 2
-    scheduler.block_table_dcp_size = 1
+    scheduler.spec_dcp_size = 1
     scheduler.num_speculative_tokens = 0
     scheduler.group_block_size = [16]
     scheduler.group_unique_specs = [[make_full_spec()]]
@@ -227,7 +227,7 @@ def test_base_scheduler_pcp_does_not_shard_attention_blocks() -> None:
 def test_base_scheduler_dcp_shards_full_attention_but_keeps_swa_block_size() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 2
-    scheduler.block_table_dcp_size = 2
+    scheduler.spec_dcp_size = 2
     scheduler.num_speculative_tokens = 0
     scheduler.group_block_size = [16, 16]
     scheduler.group_unique_specs = [[make_full_spec()], [make_sliding_spec()]]
@@ -242,7 +242,7 @@ def test_base_scheduler_dcp_shards_full_attention_but_keeps_swa_block_size() -> 
 def test_base_scheduler_keeps_single_circular_block_independent_of_prompt(spec: KVCacheSpec) -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 2
-    scheduler.block_table_dcp_size = 4
+    scheduler.spec_dcp_size = 4
     scheduler.num_speculative_tokens = 3
     scheduler.group_block_size = [16]
     scheduler.group_unique_specs = [[spec]]

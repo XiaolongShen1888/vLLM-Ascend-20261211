@@ -65,7 +65,7 @@ def scheduler():
     obj.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     obj.engine_id = "d"
     obj.pp_size = obj.pcp_size = obj.tp_size = 2
-    obj.block_table_dcp_size = obj.dcp_size = 4
+    obj.spec_dcp_size = obj.dcp_size = 4
     obj.side_channel_host = "127.0.0.1"
     obj.side_channel_port = 0
     obj._metadata_thread = None
@@ -108,7 +108,7 @@ def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
     main = FullAttentionSpec(block_size=block_size, **common)
     index = AscendSFAIndexerCacheSpec(block_size=block_size * (2 if split else 1), indexer_cp_size=tp, **common)
     scheduler.dcp_size = tp
-    scheduler.block_table_dcp_size = 1
+    scheduler.spec_dcp_size = 1
     scheduler.group_block_size = [main.block_size, index.block_size] if split else [block_size]
     scheduler.group_unique_specs = [[main], [index]] if split else [[main, index]]
     blocks = ([7, 4, 9, 5], [13, 11, 12, 10]) if split else ([7, 4, 9, 5],)
@@ -217,7 +217,7 @@ def test_shared_service_preserves_pull_query_and_completion_protocol():
 @pytest.fixture
 def producer_scheduler(scheduler):
     scheduler.kv_transfer_config.is_kv_producer = True
-    scheduler.block_table_dcp_size = scheduler.dcp_size = 1
+    scheduler.spec_dcp_size = scheduler.dcp_size = 1
     return scheduler
 
 
@@ -357,7 +357,7 @@ def test_abort_before_dispatch_preserves_routing_without_pinning_blocks(producer
 
 @pytest.mark.parametrize("external_tokens", [0, 16])
 def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, external_tokens, metaserver):
-    scheduler.block_table_dcp_size = scheduler.dcp_size = 1
+    scheduler.spec_dcp_size = scheduler.dcp_size = 1
     scheduler.set_xfer_handshake_metadata_from_workers(workers())
     entered = [threading.Event(), threading.Event()]
     release = threading.Event()
@@ -476,7 +476,7 @@ def test_metaserver_mamba_blocks_exclude_only_speculative_tail(scheduler, use_re
     scheduler.group_unique_specs[1] = [
         Mock(spec=MambaSpec, num_speculative_blocks=num_speculative_blocks, is_circular=False)
     ]
-    scheduler.block_table_dcp_size = scheduler.dcp_size = 1
+    scheduler.spec_dcp_size = scheduler.dcp_size = 1
     scheduler._metadata_thread = Mock(error=None)
     messages = []
 

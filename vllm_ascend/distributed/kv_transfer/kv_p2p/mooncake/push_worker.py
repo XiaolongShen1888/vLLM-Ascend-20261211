@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
+    get_spec_dcp_size,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -459,7 +460,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         pp = remote.metadata_by_pp_rank[rank[0]]
         index = pp.layer_names.index(layer_name)
-        local_size = self.dcp_size if spec.dcp_sharded else 1
+        local_size = get_spec_dcp_size(spec, self.spec_dcp_size)
         remote_size = remote.dcp_size if pp.dcp_sharded[index] else 1
         if is_circular_kv_cache_spec(spec):
             return 1, 1

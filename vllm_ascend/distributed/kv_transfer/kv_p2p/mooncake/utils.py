@@ -23,6 +23,8 @@ from vllm import envs
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -30,10 +32,26 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+
+
+def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int) -> int:
+    """Resolve sequence sharding without changing the scheduler spec."""
+    if isinstance(spec, AscendSFAIndexerCacheSpec) and spec.indexer_cp_size > 1:
+        return spec.indexer_cp_size
+    return ordinary_dcp_size if spec.dcp_sharded else 1
+
+
+def get_kv_cache_transfer_dcp_size(kv_cache_config: "KVCacheConfig", ordinary_dcp_size: int) -> int:
+    """Resolve transfer sharding from the planned cache specs."""
+    dcp_size = ordinary_dcp_size
+    for group in kv_cache_config.kv_cache_groups:
+        for spec in get_group_layer_layouts(group).values():
+            dcp_size = max(dcp_size, get_spec_dcp_size(spec, ordinary_dcp_size))
+    return dcp_size
 
 
 class MooncakeMetaserverClient:

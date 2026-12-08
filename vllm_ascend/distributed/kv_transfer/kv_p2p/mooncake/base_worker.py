@@ -4,7 +4,6 @@
 
 import math
 import os
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -51,6 +50,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
+    get_kv_cache_transfer_dcp_size,
+    get_spec_dcp_size,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
@@ -65,7 +66,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, get_minimax_indexer_cp_size
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -363,11 +364,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         pcp_group = get_pcp_group()
         self.pcp_rank = pcp_group.rank_in_group
         self.pcp_size = pcp_group.world_size
-        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
-        if indexer_cp > 1:
-            self.dcp_size, self.dcp_rank = indexer_cp, self.tp_rank
+        self.spec_dcp_size = get_decode_context_model_parallel_world_size()
+        self.dcp_size = get_kv_cache_transfer_dcp_size(kv_cache_config, self.spec_dcp_size)
+        if self.dcp_size != self.spec_dcp_size:
+            self.dcp_rank = self.tp_rank
         else:
-            self.dcp_size = get_decode_context_model_parallel_world_size()
             self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
 
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
@@ -413,7 +414,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.layer_name_to_group_index: dict[str, int] = {}
         self.layer_name_to_spec_index: dict[str, int] = {}
 
-        indexer_cp = get_minimax_indexer_cp_size(self.vllm_config)
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
             group_spec = get_group_layout(group)
             group_spec_indices: list[int] = []
@@ -423,17 +423,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     layer_spec = group_spec.kv_cache_specs[layer_name]
                 else:
                     layer_spec = group_spec
-                if isinstance(layer_spec, AscendSFAIndexerCacheSpec) and layer_spec.indexer_cp_size > 1:
-                    # Transfer uses rank-local token spans. The scheduler still
-                    # clips each group table by its full logical block size.
-                    layer_spec = replace(
-                        layer_spec,
-                        block_size=layer_spec.block_size // layer_spec.indexer_cp_size,
-                        indexer_cp_size=1,
-                        dcp_sharded=True,
-                    )
-                elif indexer_cp > 1:
-                    layer_spec = replace(layer_spec, dcp_sharded=False)
                 spec_index = next(
                     (index for index in group_spec_indices if self.kv_cache_specs[index] == layer_spec),
                     -1,
@@ -613,6 +602,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         kvpp_rank = self.pcp_rank * self.tp_size + self.tp_rank
         layer_names: list[str] = []
         layer_block_sizes: list[int] = []
+        layer_dcp_sharded: list[bool] = []
         group_indices: list[int] = []
         kv_caches_base_addr: list[list[int]] = []
         block_strides_per_layer: list[list[int]] = []
@@ -693,12 +683,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 layer_names.append(layer_name)
                 layer_block_size = spec.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
-                    # A replicated SFA indexer stores one physical kernel block
-                    # per DCP rank behind each scheduler block. Publish their
-                    # aggregate token span; replication size 1 deliberately
-                    # remains an ordinary DCP-sharded FA block.
+                    # Keep the scheduler span in the spec; publish rank-local tokens.
+                    layer_block_size //= spec.indexer_cp_size
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
+                layer_dcp_size = get_spec_dcp_size(spec, self.spec_dcp_size)
+                layer_dcp_sharded.append(
+                    spec.dcp_sharded if self.dcp_size == self.spec_dcp_size else layer_dcp_size > 1
+                )
                 group_indices.append(self.layer_name_to_group_index[layer_name])
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
@@ -728,7 +720,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             block_shapes=block_shapes_per_layer,
             block_size_scales=block_size_scales_per_layer,
             indexer_replication_sizes=indexer_replication_sizes,
-            dcp_sharded=[self.kv_cache_specs[self.layer_name_to_spec_index[name]].dcp_sharded for name in layer_names],
+            dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
         )

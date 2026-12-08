@@ -71,6 +71,7 @@ def test_chunked_write_matches_token_oracle(
                 sliding_window=None,
                 is_circular=False,
                 sfa_dcp_replicated_indexer_size=1,
+                indexer_cp_size=1,
             )
         ]
         if cache_kind == "replicated_indexer":
@@ -164,7 +165,7 @@ def test_short_destination_table_fails_without_writing(worker, monkeypatch):
 def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch, p_tp, d_tp):
     remote = configure(worker, monkeypatch, dcp=d_tp, tp=d_tp)
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [False]
-    worker.tp_size = worker.dcp_size = p_tp
+    worker.spec_dcp_size = worker.tp_size = worker.dcp_size = p_tp
     worker.kv_cache_specs = [Mock(spec=push_worker.MambaSpec, dcp_sharded=False, tp_replicated=False)]
     worker.start_load_kv(metadata(0, 8, prompt=8, tp=d_tp))
     worker.wait_for_save()
@@ -184,7 +185,11 @@ def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
     }[kind]
     worker.kv_cache_specs = [
         Mock(
-            spec=spec_type, dcp_sharded=kind != "swa", is_circular=kind == "circular", sfa_dcp_replicated_indexer_size=1
+            spec=spec_type,
+            dcp_sharded=kind != "swa",
+            is_circular=kind == "circular",
+            sfa_dcp_replicated_indexer_size=1,
+            indexer_cp_size=1,
         )
     ]
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [kind != "swa"]
@@ -199,7 +204,7 @@ def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
 @pytest.mark.parametrize("p_dcp,d_dcp", [(1, 4), (2, 4), (4, 2)])
 def test_dcp_sharding_flags_are_independent(worker, monkeypatch, p_sharded, d_sharded, p_dcp, d_dcp):
     remote = configure(worker, monkeypatch, dcp=d_dcp, tp=4)
-    worker.dcp_size = p_dcp
+    worker.spec_dcp_size = worker.dcp_size = p_dcp
     worker.kv_cache_specs[0].dcp_sharded = p_sharded
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [d_sharded]
     assert worker._get_layer_dcp_sizes("model.layers.0.attn", remote, (0, 0, 0)) == (
@@ -210,7 +215,7 @@ def test_dcp_sharding_flags_are_independent(worker, monkeypatch, p_sharded, d_sh
 
 @pytest.mark.parametrize("worker", ["dspark"], indirect=True)
 def test_dcp_flags_follow_layer_names_across_peers(worker):
-    worker.dcp_size = 2
+    worker.spec_dcp_size = worker.dcp_size = 2
     sharded, _, unsharded = worker.transfer_metadata.layer_names
     worker.kv_cache_specs = [
         Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=flag, is_circular=False) for flag in (True, False)
@@ -230,7 +235,7 @@ def test_dcp_flags_follow_layer_names_across_peers(worker):
 def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, p_sharded, d_sharded):
     remote = configure(worker, monkeypatch, dcp=4, tp=4)
     worker.tp_size = 4
-    worker.dcp_size = 2
+    worker.spec_dcp_size = worker.dcp_size = 2
     worker.kv_cache_specs = [
         Mock(spec=push_worker.FullAttentionSpec, dcp_sharded=p_sharded, sliding_window=None, is_circular=False)
     ]
@@ -271,7 +276,7 @@ def test_dcp_keeps_layer_event_snapshot(worker, monkeypatch):
 @pytest.mark.parametrize("worker", ["dspark"], indirect=True)
 @pytest.mark.parametrize("p_dcp", [1, 2, 4])
 def test_dcp_draft_waits_for_its_own_hook(worker, monkeypatch, p_dcp):
-    worker.dcp_size = worker.tp_size = p_dcp
+    worker.spec_dcp_size = worker.dcp_size = worker.tp_size = p_dcp
     worker.kv_cache_specs = [
         Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=True, sliding_window=None, is_circular=False)
     ]

@@ -60,7 +60,9 @@ def _flatten_chunks(
     )
 
 
-def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
+def make_thread(
+    *, thread_cls=MooncakePullRecvingThread, dcp_size=1, spec_dcp_size=None, **overrides: object
+) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
     thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -70,7 +72,8 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.pcp_rank = 0
     thread.pcp_size = 1
     thread.dcp_rank = 0
-    thread.dcp_size = 1
+    thread.dcp_size = dcp_size
+    thread.spec_dcp_size = dcp_size if spec_dcp_size is None else spec_dcp_size
     thread.num_key_value_heads = 0
     thread.num_speculative_tokens = 0
     thread.layer_names = ["model.layers.0.self_attn"]
@@ -499,6 +502,77 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
     )
 
     assert result == [(3, [10], [20])]
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("pages_per_rank", [1, 2])
+@pytest.mark.parametrize("shared_table", [False, True])
+@pytest.mark.parametrize("prefix_hit", [False, True])
+def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(tp, pages_per_rank, shared_table, prefix_hit):
+    span = 128 * tp * pages_per_rank
+    history = 3 * span + 67
+    prefix = span if prefix_hit else 0
+    positions = torch.arange((history + 127) // 128 * 128)
+    producer_ids = 1 + 2 * torch.arange(len(positions) // 128)
+    main_ids = [2, 5, 8, 11]
+    index_ids = main_ids if shared_table else [3, 7, 10, 13]
+    for rank in range(tp):
+        thread = make_thread(
+            tp_size=tp,
+            tp_rank=rank,
+            dcp_size=tp,
+            spec_dcp_size=1,
+            dcp_rank=rank,
+            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)),
+        )
+        for component in range(3):
+            is_index = component == 2
+            shards = tp if is_index else 1
+            spec = (
+                replace(make_sfa_indexer_spec(block_size=span, replication_size=1), indexer_cp_size=tp)
+                if is_index
+                else make_full_spec(block_size=span)
+            )
+            block_ids = index_ids if is_index else main_ids
+            scale = span // (128 * shards)
+            source = torch.full((int(producer_ids[-1]) + 1, 128), -17, dtype=torch.int64)
+            values = positions + 10000 * (component + 1) + (0 if is_index else rank)
+            valid = positions < history
+            source[producer_ids[positions[valid] // 128], positions[valid] % 128] = values[valid]
+            target = torch.full(((max(block_ids) + 1) * scale, 128), -99, dtype=torch.int64)
+            expected = torch.full_like(target, -99)
+            owned = (positions // 128 % tp == rank) if is_index else torch.ones_like(positions, dtype=torch.bool)
+            local_positions = positions[owned]
+            pages = torch.tensor(block_ids)[local_positions // span] * scale + local_positions % span // (128 * shards)
+            offsets = local_positions % 128
+            expected[pages, offsets] = torch.where(local_positions < history, values[owned], -17)
+            cached = local_positions < prefix
+            target[pages[cached], offsets[cached]] = values[owned][cached]
+            transfers = thread._compute_group_block_ids(
+                request_id="indexer-cp",
+                remote_tp_rank_groups=[list(range(tp))] if is_index else [[rank]],
+                remote_dcp_size=1,
+                spec_index=0,
+                local_block_size=span // shards,
+                remote_block_size=128,
+                local_group_block_ids=block_ids[prefix // span :],
+                local_full_group_block_ids=block_ids,
+                remote_group_block_ids=producer_ids.tolist(),
+                local_num_prompt_tokens=history + 1,
+                remote_num_prompt_tokens=history,
+                num_computed_tokens=prefix,
+                local_block_size_scale=scale,
+                remote_block_size_scale=1,
+                spec=spec,
+                selection_index=rank,
+                remote_interleave_size=128,
+            )
+            for remote_rank, local_pages, remote_pages in transfers:
+                assert remote_rank in range(tp)
+                for local_page, remote_page in zip(local_pages, remote_pages, strict=True):
+                    target[local_page].copy_(source[remote_page])
+            torch.testing.assert_close(target, expected, rtol=0, atol=0)
+            assert spec.block_size == span
 
 
 @pytest.mark.parametrize("rank", range(8))

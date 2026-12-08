@@ -39,9 +39,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_kv_cache_transfer_dcp_size,
+    zmq_ctx,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
-from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -408,11 +411,9 @@ class MooncakeBaseConnectorScheduler:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        # Ordinary DCP and Indexer CP are mutually exclusive. This width is used
-        # for layers whose transfer metadata marks them as sequence-sharded.
-        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
-        self.block_table_dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        self.dcp_size = indexer_cp if indexer_cp > 1 else self.block_table_dcp_size
+        # Scheduler token spans use ordinary DCP; transfer sharding is per spec.
+        self.spec_dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_size = get_kv_cache_transfer_dcp_size(kv_cache_config, self.spec_dcp_size)
         self.max_device_id = (
             self.tp_size
             * vllm_config.parallel_config.data_parallel_size
@@ -525,7 +526,7 @@ class MooncakeBaseConnectorScheduler:
             else:
                 # Indexer CP shards storage within a logical block. Only
                 # ordinary DCP multiplies the scheduler block's token span.
-                cp_size = self.block_table_dcp_size if any(spec.dcp_sharded for spec in group_specs) else 1
+                cp_size = self.spec_dcp_size if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
                 transfer_block_ids.append(blocks[:num_prompt_blocks])
         return tuple(transfer_block_ids)

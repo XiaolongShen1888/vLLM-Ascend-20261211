@@ -38,6 +38,7 @@ def producers(worker, monkeypatch):
             created.append(obj)
             obj.register_kv_caches({})
             obj.dcp_size, obj.tp_size, obj.tp_rank = dcp, tp, tp_rank
+            obj.spec_dcp_size = dcp
             obj.pcp_size, obj.pcp_rank = pcp, pcp_rank
             obj.dcp_rank = dcp_ranks[tp_rank * pcp + pcp_rank]
             obj.transfer_metadata = replace(
@@ -61,6 +62,7 @@ def producers(worker, monkeypatch):
                     sliding_window=None,
                     is_circular=False,
                     sfa_dcp_replicated_indexer_size=dcp if cache_kind in ("p_replicated", "both_replicated") else 1,
+                    indexer_cp_size=1,
                 )
             obj.kv_cache_specs = [spec]
             monkeypatch.setattr(obj, "_get_remote_metadata", lambda _: remote)
@@ -334,7 +336,7 @@ def test_mamba_dcp_preserves_tp_state_bytes(
 @pytest.mark.parametrize("p_dcp,d_dcp", [(2, 4), (4, 2), (4, 1)])
 def test_invalid_producer_interleave_is_rejected(worker, monkeypatch, p_dcp, d_dcp):
     configure(worker, monkeypatch, dcp=d_dcp, tp=d_dcp)
-    worker.tp_size = worker.dcp_size = p_dcp
+    worker.spec_dcp_size = worker.tp_size = worker.dcp_size = p_dcp
     worker.transfer_metadata = replace(worker.transfer_metadata, cp_kv_cache_interleave_size=2)
     worker.start_load_kv(metadata(0, 8, prompt=8, tp=d_dcp))
     worker.wait_for_save()

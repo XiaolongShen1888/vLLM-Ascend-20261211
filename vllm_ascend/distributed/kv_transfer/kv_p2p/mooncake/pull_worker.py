@@ -52,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
+    get_spec_dcp_size,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -135,6 +136,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.pcp_size = pcp_size
         self.dcp_rank = dcp_rank
         self.dcp_size = dcp_size
+        self.spec_dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.device = device
         self.ready_event = ready_event
         self.executor = ThreadPoolExecutor(
@@ -530,7 +532,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_dcp_size: int,
     ) -> tuple[int, int]:
         """Resolve each endpoint's sequence layout from its cache spec."""
-        local_size = self.dcp_size if spec.dcp_sharded else 1
+        local_size = get_spec_dcp_size(spec, self.spec_dcp_size)
         remote_size = remote_dcp_size if remote_metadata.dcp_sharded[remote_layer_index] else 1
         if is_circular_kv_cache_spec(spec):
             return 1, 1
@@ -880,7 +882,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
-            local_dcp_size = self.dcp_size if spec.dcp_sharded else 1
+            local_dcp_size = get_spec_dcp_size(spec, self.spec_dcp_size)
         local_dcp_rank = self.dcp_rank if local_dcp_size > 1 else 0
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1

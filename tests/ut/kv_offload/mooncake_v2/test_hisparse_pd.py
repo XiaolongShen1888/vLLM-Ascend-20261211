@@ -63,6 +63,7 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker.kv_transfer_config = NS(is_kv_consumer=True)
     worker.tp_rank, worker.tp_size, worker.pcp_rank = rank, 2, 0
+    worker.spec_dcp_size = worker.dcp_size = 1
     worker.vllm_config = NS(
         parallel_config=NS(cp_kv_cache_interleave_size=16),
         compilation_config=NS(static_forward_context={"indexer": NS()}),
