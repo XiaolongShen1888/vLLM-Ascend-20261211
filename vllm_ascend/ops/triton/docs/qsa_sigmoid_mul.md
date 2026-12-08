@@ -116,6 +116,21 @@ The benchmark compares NPU graph latency against the original two-operation
 PyTorch expression at BF16 width 768, using 100 calls per graph and seven timing
 samples. This measures the gate, not model throughput or the full QSA bundle.
 
+Direct A3 results on 2026-12-08 (r218, Triton 3.6.0, torch_npu 2.10.0.post7):
+
+| Rows | PyTorch expression (us) | Fused gate (us) | Speedup |
+| --- | --- | --- | --- |
+| 1 | 1.8432 | 1.3026 | 1.415x |
+| 4 | 2.0126 | 1.6430 | 1.225x |
+| 32 | 3.8720 | 3.6674 | 1.056x |
+| 128 | 5.8144 | 3.1696 | 1.834x |
+| 4096 | 16.8480 | 16.9300 | 0.995x |
+
+The largest measured case is approximately neutral (0.5% slower). The hardware
+suite passed 105 cases; A5 hardware was not available for this validation and
+is not claimed as tested. Full raw samples and environment are in the PR review
+evidence, rather than inferred from model throughput.
+
 White-box specialization assessment:
 
 - `BLOCK_SIZE`, `BLOCK_ROWS` and `FLAT` are constexpr and follow the bounded
@@ -131,6 +146,10 @@ White-box specialization assessment:
 - The benchmark records actual Triton in-memory specialization keys, hashes and
   metadata. It separates startup TP8 shapes, a subsequent synthetic serving
   shape/valid-row sweep, and additional TP widths. It is not a GPQA trace.
+  In the fresh-cache A3 run above, startup produced two variants (row and flat);
+  the subsequent 48 serving combinations produced zero additional variants.
+  The three additional TP widths produced three further variants. These are
+  observed in-process JIT artifacts, not a count of model graph compilations.
 - There is no explicit warmup-registry entry. The operator must be compiled
   before graph capture; eager launches remain lazy. The graph test and benchmark
   exercise pre-capture launches. A future bundle enabling additional dtypes,
