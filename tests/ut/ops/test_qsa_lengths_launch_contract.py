@@ -12,15 +12,22 @@ import torch
 
 @pytest.fixture
 def wrappers():
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/prepare_qsa_visible_lengths_triton.py"
+    source = (
+        Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/prepare_qsa_visible_lengths_triton.py"
+    )
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in (
-        "prepare_qsa_lengths", "prepare_qsa_visible_lengths"
-    )]
+    tree.body = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name in ("prepare_qsa_lengths", "prepare_qsa_visible_lengths")
+    ]
     lengths_kernel, visible_kernel = MagicMock(), MagicMock()
-    namespace = dict(torch=torch, triton=SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
-                     _prepare_qsa_lengths_kernel=lengths_kernel,
-                     _prepare_qsa_visible_lengths_kernel=visible_kernel)
+    namespace = dict(
+        torch=torch,
+        triton=SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+        _prepare_qsa_lengths_kernel=lengths_kernel,
+        _prepare_qsa_visible_lengths_kernel=visible_kernel,
+    )
     exec(compile(tree, str(source), "exec"), namespace)
     return SimpleNamespace(**namespace), lengths_kernel, visible_kernel
 

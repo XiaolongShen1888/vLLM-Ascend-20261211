@@ -276,4 +276,3 @@ def test_mxfp_packed_projection_rejects_empty_weights(projection, empty_axis):
     side.weight = torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
     side.weight_scale = torch.empty((shape[0], shape[1] // 32), dtype=torch.uint8, device="meta")
     assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
-
