@@ -80,7 +80,7 @@ def _capture(op, hcom, layers, workspace_id, stream):
 def _worker(rank, size, port):
     torch.npu.set_device(rank)
     torch.set_num_threads(1)
-    assert enable_custom_op(), "vLLM Ascend custom ops must load on the A5 nightly runner"
+    assert enable_custom_op(), "vLLM Ascend custom ops must load on the A5 PR runner"
     dist.init_process_group(
         "hccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=size, timeout=_HCCL_TIMEOUT
     )
@@ -94,8 +94,7 @@ def _worker(rank, size, port):
         op = torch.ops._C_ascend.kimi_mm_reducescatter
         torch.manual_seed(7289 + rank)
         layers = [_make_projection(rank, size, group, weight_layout=layout) for layout in ("dense", "nz_nk", "nz_kn")]
-        extra_sizes = (128, 136, 256, 264, 769, 776, 4097) if size == 8 else (128, 776)
-        tail_layers = [_make_projection(rank, size, group, m=m) for m in extra_sizes]
+        tail_layers = [_make_projection(rank, size, group, m=m) for m in (128, 776)]
         # A separate id on the same group and the same id on another group
         # each have their own slot flags and addresses.
         lane_layer = _make_projection(rank, size, group)
@@ -112,14 +111,6 @@ def _worker(rank, size, port):
         assert default_out is not None and default_out.shape == valid.reference.shape
         torch.testing.assert_close(default_out[: valid.output.size(0)], valid.output, atol=0, rtol=0)
         assert op(valid.weight, hcom, valid.x[:-1], workspace_id=1) is None
-        if size == 8:
-            unaligned = next(layer for layer in tail_layers if layer.x.size(0) == 769)
-            full = op(unaligned.weight, hcom, unaligned.x, workspace_id=1)
-            assert full is not None and full.shape == unaligned.reference.shape
-            rows = full.size(0)
-            valid_rows = min(rows, unaligned.x.size(0) - rank * rows)
-            torch.testing.assert_close(full[: unaligned.output.size(0)], unaligned.output, atol=0, rtol=0)
-            assert torch.count_nonzero(full[valid_rows:]).item() == 0
         too_many_rows = torch.empty_like(valid.reference).repeat(2, 1)
         assert op(valid.weight, hcom, valid.x, too_many_rows, workspace_id=1) is None
         # This intentionally malformed API call tests startup consensus, not
@@ -165,9 +156,9 @@ def _worker(rank, size, port):
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="requires Ascend A5")
-@pytest.mark.parametrize("size", (2, 4, 8))
+@pytest.mark.parametrize("size", (2, 4))
 def test_kimi_mm_reducescatter(size):
-    assert torch.npu.device_count() >= size, "the A5 nightly runner must expose the requested group"
+    assert torch.npu.device_count() >= size, "the A5 PR runner must expose the requested group"
     context = mp.spawn(_worker, args=(size, get_open_port()), nprocs=size, join=False)
     deadline = monotonic() + _WORKER_TIMEOUT
     try:
