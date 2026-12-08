@@ -58,9 +58,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 
 try:
-    _qsa_rmsnorm_mrope = importlib.import_module(
-        "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope"
-    )
+    _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
 except ModuleNotFoundError as exc:
     if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope":
         raise
@@ -118,6 +116,8 @@ except ModuleNotFoundError as exc:
 
     def qsa_dynamic_quant_prefix(prepared_input, num_tokens):
         raise RuntimeError("QSA projection optimization is unavailable")
+
+
 from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
 
 from .topk_buffer import share_topk_buffer
@@ -131,9 +131,7 @@ def _missing_qsa_joint_store(*args, **kwargs) -> None:
     raise RuntimeError("QSA joint key/position store is unavailable")
 
 
-qsa_store_key_position_rows_fused = getattr(
-    _qsa_kernels, "qsa_store_key_position_rows", _missing_qsa_joint_store
-)
+qsa_store_key_position_rows_fused = getattr(_qsa_kernels, "qsa_store_key_position_rows", _missing_qsa_joint_store)
 qsa_store_packed_key_position_rows_fused = getattr(
     _qsa_kernels, "qsa_store_packed_key_position_rows", _missing_qsa_joint_store
 )
@@ -1627,6 +1625,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             is_index_group_leader=True,
         )
         return replace(config, spec=spec)
+
     @staticmethod
     def _can_fuse_main_kv_store(
         key: torch.Tensor,

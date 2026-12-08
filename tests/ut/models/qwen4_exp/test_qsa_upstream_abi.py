@@ -78,8 +78,14 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
     torch.testing.assert_close(projected_positions, positions[:2])
     layer._update_and_compress.assert_called_once_with(keys, projected_positions, metadata, metadata, pcp_payload=None)
     layer._select.assert_called_once_with(
-        query, metadata, selected, main_key=None, main_value=None,
-        main_key_cache=None, main_value_cache=None, main_slot_mapping=None,
+        query,
+        metadata,
+        selected,
+        main_key=None,
+        main_value=None,
+        main_key_cache=None,
+        main_value_cache=None,
+        main_slot_mapping=None,
         main_source_row_map=None,
     )
     torch.testing.assert_close(gate, torch.full_like(gate, 7.0))

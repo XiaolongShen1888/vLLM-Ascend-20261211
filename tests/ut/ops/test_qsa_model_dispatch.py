@@ -165,16 +165,20 @@ def test_compression_dispatch_and_ring_order(head_dim, case, with_position_ring)
     # Device wrappers are boundaries; exercise the current model's bool-return
     # dispatch and its fallback with the real host tensor predicate.
     ns = layer._update_and_compress.__globals__
+
     def try_fused(*args, **kwargs):
         if not ns["can_fuse_qsa_compress_norm_store"](args[0], args[10], args[12]):
             return False
         compression(*args[:10], norm_weight=args[10], compressed_cache=args[12])
         return True
+
     ns["try_qsa_compress_groups_norm_rope_store"] = Mock(side_effect=try_fused)
+
     def paired_store(cache, position_cache, slots, rows, position_rows):
         assert cache is raw_cache and position_cache is position_ring
         torch.testing.assert_close(rows, token_k[:2])
         events.append("store_raw_and_positions")
+
     ns["qsa_store_key_position_rows_fused"] = Mock(side_effect=paired_store)
     layer.compress_ratio, layer.index_head_dim = 4, head_dim
     layer.k_layernorm = SimpleNamespace(weight=torch.empty(head_dim, dtype=torch.bfloat16), variance_epsilon=1e-6)

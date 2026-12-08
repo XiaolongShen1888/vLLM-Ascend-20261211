@@ -5,6 +5,7 @@ PR24537 replaced the old explicit stream fork with widened projection/shared
 quantization. Verify its real current interfaces instead of removed helpers.
 Device kernels are boundary mocks; these are not NPU numerical tests.
 """
+
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,9 +36,15 @@ def test_precomputed_projection_preserves_cache_update_and_mtp_reuse(skip_topk, 
     query, key = torch.zeros(4, 4, 128), torch.ones(4, 1, 128)
     out = torch.full((2, 3), 7, dtype=torch.int32)
     payload = torch.empty(4, 67, dtype=torch.int32) if pcp else None
-    actual, _ = layer(hidden, positions, out, attn=None,
-                      projected_index_query=query, projected_index_key=key,
-                      indexer_pcp_payload=payload)
+    actual, _ = layer(
+        hidden,
+        positions,
+        out,
+        attn=None,
+        projected_index_query=query,
+        projected_index_key=key,
+        indexer_pcp_payload=payload,
+    )
     assert actual is out
     layer.project_qk.assert_not_called()
     args = layer._update_and_compress.call_args.args
@@ -58,9 +65,14 @@ def test_incomplete_precomputed_pair_uses_single_normal_projection(missing):
     layer.project_qk = Mock(return_value=(q, k))
     hidden, positions = torch.zeros(4, 8), torch.arange(4)
     out = torch.zeros(2, 3, dtype=torch.int32)
-    layer(hidden, positions, out, attn=None,
-          projected_index_query=None if missing in ("query", "both") else q,
-          projected_index_key=None if missing in ("key", "both") else k)
+    layer(
+        hidden,
+        positions,
+        out,
+        attn=None,
+        projected_index_query=None if missing in ("query", "both") else q,
+        projected_index_key=None if missing in ("key", "both") else k,
+    )
     layer.project_qk.assert_called_once()
     torch.testing.assert_close(layer.project_qk.call_args.args[0], hidden[:2])
     layer._update_and_compress.assert_called_once()
@@ -79,11 +91,13 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
     projection = torch.zeros(2, 24)
     index_projection = torch.zeros(2, 8)
     layer = SimpleNamespace(
-        fuse_indexer_projection=fused, use_fused_qsa_prepare=True,
+        fuse_indexer_projection=fused,
+        use_fused_qsa_prepare=True,
         layer_name="mtp.layers.0" if mtp else "layers.0",
         qkv_proj=Mock(return_value=(projection, None)),
         indexer=SimpleNamespace(index_qk_proj=Mock(return_value=(index_projection, None))),
-        _run_qsa=Mock(), _main_fused_norm_rope_eligible=Mock(return_value=True),
+        _run_qsa=Mock(),
+        _main_fused_norm_rope_eligible=Mock(return_value=True),
     )
     monkeypatch.setattr(
         qsa,

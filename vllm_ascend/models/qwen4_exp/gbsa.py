@@ -114,8 +114,10 @@ def qsa_gbsa_attention(
             max_seqlen_kv=int(logical_max_seqlen_kv),
             **common,
         )
-    use_direct_output = _GBSA_ACCEPTS_OUT and output.is_contiguous() and hasattr(
-        torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
+    use_direct_output = (
+        _GBSA_ACCEPTS_OUT
+        and output.is_contiguous()
+        and hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
     )
     output_args = {"out": output} if use_direct_output else {}
     result, _ = generic_block_sparse_attention(

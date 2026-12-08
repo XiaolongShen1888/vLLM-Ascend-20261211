@@ -7,7 +7,6 @@ from importlib.util import find_spec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
-
 _QSA_KERNEL_BUNDLE_AVAILABLE = (
     find_spec("vllm_ascend.models.qwen4_exp.qsa_projection_quant") is not None
     and find_spec("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache") is not None
