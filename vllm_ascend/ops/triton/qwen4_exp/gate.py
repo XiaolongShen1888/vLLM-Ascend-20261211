@@ -7,45 +7,86 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+_PREFILL_MIN_ROWS = 128
+_MAX_TILE_ELEMENTS = 8192
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["num_actual_tokens", "rows"])
 def _qsa_sigmoid_mul_kernel(
-    output, gate, output_row_stride, gate_row_stride, width, num_actual_tokens, BLOCK: tl.constexpr
+    output_ptr,
+    gate_ptr,
+    output_row_stride,
+    gate_row_stride,
+    width,
+    rows,
+    num_actual_tokens,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    FLAT: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK)
-    mask = offsets < width
-    live = row < num_actual_tokens
-    values = tl.load(output + row * output_row_stride + offsets, mask=mask & live, other=0.0).to(tl.float32)
-    gates = tl.load(gate + row * gate_row_stride + offsets, mask=mask & live, other=0.0).to(tl.float32)
+    if FLAT:
+        output_offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        gate_offsets = output_offsets
+        mask = output_offsets < rows * width
+        live = output_offsets < num_actual_tokens * width
+    else:
+        row = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+        offsets = tl.arange(0, BLOCK_SIZE)[None, :]
+        output_offsets = row * output_row_stride + offsets
+        gate_offsets = row * gate_row_stride + offsets
+        mask = (offsets < width) & (row < rows)
+        live = row < num_actual_tokens
+    values = tl.load(output_ptr + output_offsets, mask=mask & live, other=0.0).to(tl.float32)
+    gates = tl.load(gate_ptr + gate_offsets, mask=mask & live, other=0.0).to(tl.float32)
     tl.store(
-        output + row * output_row_stride + offsets,
+        output_ptr + output_offsets,
         tl.where(live, values * tl.sigmoid(gates), 0.0),
         mask=mask,
     )
 
 
 def qsa_sigmoid_mul_(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens: int) -> None:
-    """Gate live QSA rows and zero graph-padding rows in one launch."""
+    """Gate leading live rows in place; zero the remaining rows.
+
+    Inputs are equally shaped NPU matrices with matching FP16/BF16/FP32 dtype,
+    dense inner rows and non-overlapping storage. The outer row stride may
+    include padding. The production graph caller passes the physical row count:
+    attention has already zeroed padding rows before this operation.
+    """
     if output.shape != gate.shape:
         raise ValueError("QSA output and gate must have the same shape")
     if output.ndim != 2:
         raise ValueError("QSA output and gate must be two-dimensional")
     if output.stride(1) != 1 or gate.stride(1) != 1:
         raise ValueError("QSA output and gate must be contiguous in the last dimension")
+    if output.device.type != "npu" or gate.device != output.device:
+        raise ValueError("QSA output and gate must share an NPU device")
+    if output.dtype not in (torch.float16, torch.bfloat16, torch.float32) or gate.dtype != output.dtype:
+        raise ValueError("QSA output and gate must have the same FP16, BF16 or FP32 dtype")
     rows, width = output.shape
+    if width > _MAX_TILE_ELEMENTS:
+        raise ValueError("QSA gate width must not exceed 8192")
     if not 0 <= num_actual_tokens <= rows:
         raise ValueError("QSA actual token count must be within the output row count")
-    if rows == 0:
+    if rows == 0 or width == 0:
         return
-    _qsa_sigmoid_mul_kernel[(rows,)](
+    flat = rows >= _PREFILL_MIN_ROWS and output.is_contiguous() and gate.is_contiguous()
+    block_size = _MAX_TILE_ELEMENTS if flat else triton.next_power_of_2(width)
+    # Amortize per-program overhead for prefill without reducing the number of
+    # programs available to small decode batches. Bound tile storage at wide TP.
+    block_rows = min(8, max(1, _MAX_TILE_ELEMENTS // block_size)) if rows >= _PREFILL_MIN_ROWS and not flat else 1
+    programs = triton.cdiv(rows * width, block_size) if flat else triton.cdiv(rows, block_rows)
+    _qsa_sigmoid_mul_kernel[(programs,)](
         output,
         gate,
         output.stride(0),
         gate.stride(0),
         width,
+        rows,
         num_actual_tokens,
-        BLOCK=triton.next_power_of_2(width),
+        BLOCK_SIZE=block_size,
+        BLOCK_ROWS=block_rows,
+        FLAT=flat,
         num_warps=8,
     )
 

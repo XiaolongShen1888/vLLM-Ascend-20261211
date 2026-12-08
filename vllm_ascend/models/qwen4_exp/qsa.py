@@ -1871,9 +1871,21 @@ def _qsa_shared_dynamic_quant_with_output(
         layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
 
 
+def _qsa_shared_dynamic_quant_fake(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    # The schema already describes writes to the caller-provided buffers.
+    return None
+
+
 direct_register_custom_op(
     op_name="ascend_qsa_shared_dynamic_quant",
     op_func=_qsa_shared_dynamic_quant_with_output,
+    fake_impl=_qsa_shared_dynamic_quant_fake,
     mutates_args=["output", "gate"],
 )
 
