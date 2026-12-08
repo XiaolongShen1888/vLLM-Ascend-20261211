@@ -4,16 +4,12 @@
 import pytest
 import torch
 import torch_npu  # noqa: F401
-from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_packed_key_position_rows
 
-pytestmark = [
-    pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3"),
-    pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"),
-]
+pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
 
 
 def _cache(width, dtype, padded):
