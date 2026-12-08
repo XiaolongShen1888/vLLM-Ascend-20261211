@@ -58,24 +58,21 @@ custom-op schema declares `output` mutable; its fake implementation returns
   more rows, dense inputs use flat 8192-element blocks, avoiding row-padding
   computation. Strided inputs group up to eight rows per program, with a budget
   of 8192 tile elements to bound local storage. The fixed eight-warp launch
-  policy avoids autotuning during capture. The benchmark below measures this
-  policy directly.
+  policy avoids autotuning during capture.
 - This operator does not replace an upstream Triton kernel. Override-table
   registration and upstream signature/count tests are **N/A**.
 
 ## Origin and Differences
 
-- **Origin**: A new fused implementation of the existing QSA expression
-  `output * torch.sigmoid(gate)`, not a new model computation or new weights.
+- **Origin**: Evolves the QSA output-gate kernel first introduced in PR #24537.
+  The computation is the existing expression `output * torch.sigmoid(gate)`.
+  The Ascend implementation adds no new model computation or weights.
 - **Differences**: Fuse sigmoid, multiplication and optional invalid-row clearing
   into one launch; use FP32 intermediate arithmetic; write into the existing
   attention output buffer instead of creating a separate gated result.
-- **Companion PR boundary**: Runtime/metadata integration and this gate belong to
-  #24887. Projection and sparse helpers belong to #24538; compressed cache, GBSA
-  and rotary paths belong to #24539. GDN/PCP and MoE/HC remain in #24540 and
-  #24541. The runtime capability check preserves the established model path
-  while the optional QSA bundle is absent. No companion implementation is copied
-  into this operator.
+- **Compatibility**: The model selects this implementation through its
+  capability and input-contract checks. Unsupported configurations retain the
+  established QSA path.
 
 ## Test Cases
 
@@ -102,61 +99,14 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_sigmo
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/qwen4_exp/test_qsa_graph_gate_rows.py
 ```
 
-## Performance and JIT Validation
+## Compilation and Warmup
 
-The external validation script `benchmark_qsa_sigmoid_mul.py` is supplied with
-the PR review evidence; it is not a repository benchmark dependency. Run it with
-an unused cache directory in a fresh process for the cold-cache audit:
-
-```bash
-TRITON_CACHE_DIR=/tmp/qsa-gate-audit-unique python /path/to/validation/benchmark_qsa_sigmoid_mul.py --output /tmp/qsa-gate-audit.json
-```
-
-The benchmark compares NPU graph latency against the original two-operation
-PyTorch expression at BF16 width 768, using 100 calls per graph and seven timing
-samples. This measures the gate, not model throughput or the full QSA bundle.
-
-Direct A3 results on 2026-12-08 (r218, Triton 3.6.0, torch_npu 2.10.0.post7):
-
-| Rows | PyTorch expression (us) | Fused gate (us) | Speedup |
-| --- | --- | --- | --- |
-| 1 | 1.8432 | 1.3026 | 1.415x |
-| 4 | 2.0126 | 1.6430 | 1.225x |
-| 32 | 3.8720 | 3.6674 | 1.056x |
-| 128 | 5.8144 | 3.1696 | 1.834x |
-| 4096 | 16.8480 | 16.9300 | 0.995x |
-
-The largest measured case is approximately neutral (0.5% slower). The hardware
-suite passed 105 cases; A5 hardware was not available for this validation and
-is not claimed as tested. Full raw samples and environment are in the PR review
-evidence, rather than inferred from model throughput.
-
-White-box specialization assessment:
-
-- `BLOCK_SIZE`, `BLOCK_ROWS` and `FLAT` are constexpr and follow the bounded
-  decode/prefill and dense/strided tiling policy. The row path changes block width
-  at width power-of-two boundaries; the flat path uses a fixed 8192 elements.
-- Pointer dtype/alignment, scalar type/divisibility, row strides, target/compiler
-  and effective compiler options can create distinct variants. The full tensor
-  address is not a specialization key.
-- `num_actual_tokens` and `rows` are runtime control flow with
-  `do_not_specialize`: exact one, multiples of sixteen and other row values do
-  not need separate variants within one tiling policy.
-- Changing only the launch grid or tensor contents does not create a variant.
-- The benchmark records actual Triton in-memory specialization keys, hashes and
-  metadata. It separates startup TP8 shapes, a subsequent synthetic serving
-  shape/valid-row sweep, and additional TP widths. It is not a GPQA trace.
-  In the fresh-cache A3 run above, startup produced two variants (row and flat);
-  the subsequent 48 serving combinations produced zero additional variants.
-  The three additional TP widths produced three further variants. These are
-  observed in-process JIT artifacts, not a count of model graph compilations.
-- There is no explicit warmup-registry entry. The operator must be compiled
-  before graph capture; eager launches remain lazy. The graph test and benchmark
-  exercise pre-capture launches. A future bundle enabling additional dtypes,
-  widths or layouts must assess and cover its corresponding variants; no global
-  zero-serving-compilation guarantee is claimed for untested configurations.
-
-Hardware results and model baseline comparisons are recorded in the PR
-description, with their exact source and dependency scope. A standalone model
-run with the optional QSA bundle absent does not validate the optimized model
-branch, even though this operator is tested directly on an NPU.
+- `BLOCK_SIZE`, `BLOCK_ROWS` and `FLAT` determine the row/flat launch tiling.
+  `num_actual_tokens` and `rows` remain runtime values and use
+  `do_not_specialize` to avoid value-based variants.
+- Tensor dtype, alignment, strides, target and compiler options may produce
+  separate Triton specializations. Changing only tensor contents or launch grid
+  does not.
+- The first launch compiles each required specialization. The operator must be
+  invoked before graph capture for the captured configuration. This operator has
+  no explicit warmup-registry entry.
