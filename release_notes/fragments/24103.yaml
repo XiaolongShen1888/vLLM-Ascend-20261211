@@ -1,0 +1,10 @@
+pr: 24103
+entries:
+  - category: feature
+    text: >-
+      Added support for disaggregated SFA serving with Decode Context
+      Parallelism (DCP) on Prefill and HiSparse on Decode over
+      `MooncakeConnectorV2` (`transfer_backend: "memfabric"`, pull mode).
+      Enable `--decode-context-parallel-size > 1` on Prefill and
+      `hisparse_config` in `--attention-config` on Decode while keeping
+      Decode at PCP=1 and DCP=1.
