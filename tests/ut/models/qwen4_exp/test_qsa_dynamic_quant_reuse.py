@@ -197,3 +197,83 @@ def test_mxfp_packed_projection_keeps_unvalidated_layouts_on_dual_path(projectio
         side.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
     assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
 
+
+@pytest.mark.parametrize("target", ["main", "side"])
+@pytest.mark.parametrize("guard", ["bias", "return_bias", "wrapper_subclass", "adapter_subclass", "scheme_subclass"])
+def test_exact_projection_contract_rejects_unsupported_variants(projection, target, guard):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    layer = main if target == "main" else side
+    if guard == "bias":
+        layer.bias = torch.zeros(8)
+    elif guard == "return_bias":
+        layer.return_bias = False
+    elif guard == "wrapper_subclass":
+        layer.__class__ = type("DerivedWrapper", (type(layer),), {})
+    elif guard == "adapter_subclass":
+        layer.quant_method = type("DerivedAdapter", (AscendLinearMethod,), {})()
+    else:
+        layer.quant_method.quant_method = type("DerivedScheme", (AscendW8A8DynamicLinearMethod,), {})()
+    assert not projection.can_reuse_qsa_dynamic_quant(main, side)
+    assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+
+
+def test_replicated_custom_op_requires_exact_supported_type(projection):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    side.custom_op = CustomReplicatedOp()
+    assert projection.can_reuse_qsa_dynamic_quant(main, side)
+    side.custom_op = type("DerivedReplicatedOp", (CustomReplicatedOp,), {})()
+    assert not projection.can_reuse_qsa_dynamic_quant(main, side)
+
+
+@pytest.mark.parametrize("shape", [(), (8,), (0, 8), (8, 0), (2, 1, 8)])
+def test_quant_input_rejects_empty_or_nonmatrix_shape(projection, shape):
+    assert not projection.can_share_qsa_quant_input(torch.empty(shape, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.int8, torch.int64])
+def test_quant_input_rejects_unsupported_dtype(projection, dtype):
+    assert not projection.can_share_qsa_quant_input(torch.empty((2, 8), dtype=dtype))
+
+
+@pytest.mark.parametrize("active", [0, 1, 7, 8])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
+def test_prefix_preserves_storage_values_and_output_dtype(projection, active, output_dtype):
+    quantized = torch.arange(64, dtype=torch.int8).reshape(8, 8)
+    scale = torch.arange(1, 9, dtype=torch.float32)
+    before_quantized, before_scale = quantized.clone(), scale.clone()
+    packet = PreparedLinearInput(quantized, scale, output_dtype)
+    prefix = projection.qsa_dynamic_quant_prefix(packet, active)
+    assert prefix.output_dtype == output_dtype
+    assert prefix.quantized.shape == (active, 8)
+    assert prefix.scale.shape == (active,)
+    assert prefix.quantized.untyped_storage().data_ptr() == quantized.untyped_storage().data_ptr()
+    assert prefix.scale.untyped_storage().data_ptr() == scale.untyped_storage().data_ptr()
+    torch.testing.assert_close(prefix.quantized, before_quantized[:active], rtol=0, atol=0)
+    torch.testing.assert_close(prefix.scale, before_scale[:active], rtol=0, atol=0)
+    torch.testing.assert_close(quantized, before_quantized, rtol=0, atol=0)
+    torch.testing.assert_close(scale, before_scale, rtol=0, atol=0)
+
+
+def test_prepare_preserves_input_and_requested_output_dtype(projection):
+    main = AscendQKVParallelLinear()
+    hidden = torch.tensor([[0.0, -1.0, 2.0, -3.0, 4.0, 0.0, 1.0, 2.0]], dtype=torch.bfloat16)
+    before = hidden.clone()
+    prepared = projection.prepare_qsa_dynamic_quant(main, hidden)
+    assert prepared.output_dtype == hidden.dtype
+    assert prepared.quantized.dtype == torch.int8
+    assert main.quant_method.quant_method.quant_calls == 1
+    torch.testing.assert_close(hidden, before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("empty_axis", [0, 1])
+def test_mxfp_packed_projection_rejects_empty_weights(projection, empty_axis):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    for layer in (main, side):
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+        layer.weight = torch.empty((32, 64), dtype=torch.float8_e4m3fn, device="meta")
+        layer.weight_scale = torch.empty((32, 2), dtype=torch.uint8, device="meta")
+    shape = (0, 64) if empty_axis == 0 else (32, 0)
+    side.weight = torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
+    side.weight_scale = torch.empty((shape[0], shape[1] // 32), dtype=torch.uint8, device="meta")
+    assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
+
