@@ -8,6 +8,9 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _FUSED_INDEX_HEAD_DIM = 128
+_PACKED_KEY_WORDS = _FUSED_INDEX_HEAD_DIM // 2  # Two BF16 key values per INT32 word.
+_PACKED_POSITION_WORDS = 3  # Temporal, height and width positions.
+_PACKED_PAYLOAD_WORDS = _PACKED_KEY_WORDS + _PACKED_POSITION_WORDS
 _FUSED_ROPE_DIM = 64
 _FUSED_COMPRESS_RATIO = 4
 _COMPRESS_BLOCK_M = 16
@@ -1345,12 +1348,17 @@ def qsa_store_packed_key_position_rows(
     """Store rank-major packed indexer K/positions without materializing views."""
     if payload.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA packed cache stores require Triton")
-    if payload.ndim != 2 or payload.shape[1] != 67 or payload.dtype != torch.int32 or payload.stride(1) != 1:
-        raise ValueError("QSA packed rows must be contiguous [rows, 67] int32")
-    if key_cache.ndim != 4 or key_cache.shape[2:] != (1, 128):
-        raise ValueError("QSA packed key cache must use [pages, page_size, 1, 128]")
-    if position_cache.ndim != 4 or position_cache.shape[2:] != (1, 3):
-        raise ValueError("QSA packed position cache must use [pages, page_size, 1, 3]")
+    if (
+        payload.ndim != 2
+        or payload.shape[1] != _PACKED_PAYLOAD_WORDS
+        or payload.dtype != torch.int32
+        or payload.stride(1) != 1
+    ):
+        raise ValueError(f"QSA packed rows must be contiguous [rows, {_PACKED_PAYLOAD_WORDS}] int32")
+    if key_cache.ndim != 4 or key_cache.shape[2:] != (1, _FUSED_INDEX_HEAD_DIM):
+        raise ValueError(f"QSA packed key cache must use [pages, page_size, 1, {_FUSED_INDEX_HEAD_DIM}]")
+    if position_cache.ndim != 4 or position_cache.shape[2:] != (1, _PACKED_POSITION_WORDS):
+        raise ValueError(f"QSA packed position cache must use [pages, page_size, 1, {_PACKED_POSITION_WORDS}]")
     if position_cache.shape[:2] != key_cache.shape[:2]:
         raise ValueError("QSA packed key and position caches must share page count and page size")
     if key_cache.dtype != torch.bfloat16 or position_cache.dtype != torch.int64:
@@ -1394,7 +1402,7 @@ def qsa_store_packed_key_position_rows(
         POSITION_WIDTH=position_cache.shape[3],
         BLOCK_D=triton.next_power_of_2(key_cache.shape[3]),
         USE_SOURCE_ROW_MAP=source_row_map is not None,
-        POSITION_OFFSET=64,
+        POSITION_OFFSET=_PACKED_KEY_WORDS,
         num_warps=4,
     )
 
