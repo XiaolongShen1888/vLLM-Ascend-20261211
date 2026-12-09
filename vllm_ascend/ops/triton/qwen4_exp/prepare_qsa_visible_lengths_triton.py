@@ -87,6 +87,9 @@ def prepare_qsa_lengths(
     compress_ratio: int = 4,
 ) -> None:
     """Prepare all request-sized LightningIndexer inputs in one launch."""
+    vectors = (lengths, query_start_loc, compressed_lengths, residual_lengths, cu_seqlens_q)
+    if any(vector.ndim != 1 or vector.stride(0) != 1 for vector in vectors):
+        raise ValueError("QSA prepared lengths require contiguous one-dimensional vectors")
     if requests < 0 or requests > lengths.shape[0]:
         raise ValueError("QSA prepared request count exceeds length capacity")
     if compressed_lengths.shape[0] < requests or residual_lengths.shape[0] < requests:
