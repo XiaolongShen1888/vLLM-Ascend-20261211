@@ -13,6 +13,69 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+requires_qsa_devices = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+)
+
+
+@requires_qsa_devices
+@pytest.mark.parametrize("groups", [31, 128, 511, 512])
+@pytest.mark.parametrize("sort_complete_groups", [False, True])
+@torch.no_grad()
+def test_gbsa_preparation_shuffled_groups_with_invalid_entries(groups, sort_complete_groups):
+    generator = torch.Generator().manual_seed(803)
+    compact = torch.full((2, 2 * (groups + 3)), -1, dtype=torch.int32, device="npu")[:, ::2]
+    compact[:, :groups] = torch.stack([torch.randperm(groups, generator=generator) for _ in range(2)]).to("npu")
+    compact[:, [0, groups // 3, groups // 2]] = -1
+    compact[0, groups // 4] = groups + 1
+    positions = torch.tensor([groups * 3 // 4 * 4 - 1, groups * 4 - 1], dtype=torch.int32, device="npu")
+    lengths = positions + 1
+    requests = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    pages_per_request = (groups * 4 + 127) // 128
+    table = torch.arange(2 * pages_per_request, dtype=torch.int32, device="npu").reshape(2, pages_per_request)
+    inputs = (compact, positions, lengths, requests, table)
+    before = [tensor.clone() for tensor in inputs]
+    sparse, counts, visible, cu_query, pages = prepare_qsa_gbsa_inputs(
+        *inputs, 2, sort_complete_groups=sort_complete_groups
+    )
+    expected_rows, expected_counts = [], []
+    for row, length in enumerate(lengths.cpu().tolist()):
+        selected = compact[row, :groups].cpu()
+        valid = (selected >= 0) & (selected < length // 4)
+        prefix = selected[valid]
+        assert not torch.equal(prefix, prefix.sort().values)
+        expected_counts.append(prefix.numel())
+        suffix = torch.full_like(selected[~valid], -1) if sort_complete_groups else selected[~valid]
+        expected_rows.append(torch.cat((prefix.sort().values if sort_complete_groups else prefix, suffix)))
+    torch.testing.assert_close(sparse.cpu(), torch.stack(expected_rows).expand(2, -1, -1), rtol=0, atol=0)
+    torch.testing.assert_close(counts.cpu(), torch.tensor(expected_counts).expand(2, -1).int(), rtol=0, atol=0)
+    torch.testing.assert_close(visible, lengths, rtol=0, atol=0)
+    torch.testing.assert_close(cu_query.cpu(), torch.arange(3), rtol=0, atol=0)
+    torch.testing.assert_close(pages, table, rtol=0, atol=0)
+    for tensor, old in zip(inputs, before):
+        torch.testing.assert_close(tensor, old, rtol=0, atol=0)
+
+
+@requires_qsa_devices
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("stride", [1, 2])
+@torch.no_grad()
+def test_gbsa_sort_preserves_wide_integer_group_ids(dtype, stride):
+    compact = torch.full((1, 35 * stride), -1, dtype=dtype, device="npu")[:, ::stride]
+    groups = torch.tensor([2**24 + 1, 0, 2**29 - 2, 2**24, 2**28 + 3, 2**29 - 1], dtype=dtype, device="npu")
+    compact[0, : groups.numel()] = groups
+    sparse, counts, _, _, _ = prepare_qsa_gbsa_inputs(
+        compact,
+        torch.tensor([2**31 - 2], dtype=dtype, device="npu"),
+        torch.tensor([2**31 - 1], dtype=dtype, device="npu"),
+        torch.tensor([0], dtype=dtype, device="npu"),
+        torch.zeros((1, 1), dtype=torch.int32, device="npu"),
+        1,
+    )
+    expected = torch.full((1, 1, 32), -1, dtype=torch.int32, device="npu")
+    expected[0, 0, :5] = groups[:5].cpu().sort().values.int().to("npu")
+    torch.testing.assert_close(sparse, expected, rtol=0, atol=0)
+    assert counts.item() == 5
 
 
 @requires_a3

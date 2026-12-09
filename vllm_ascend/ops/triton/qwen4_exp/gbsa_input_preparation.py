@@ -6,6 +6,15 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def _copy_qsa_compact_rows_kernel(source, target, row_stride, column_stride, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.arange(0, BLOCK)
+    safe_columns = tl.minimum(columns, WIDTH - 1)
+    values = tl.load(source + row * row_stride + safe_columns * column_stride, columns < WIDTH, other=0)
+    tl.store(target + row * WIDTH + safe_columns, values, columns < WIDTH)
+
+
+@triton.jit
 def _prepare_qsa_gbsa_rows_kernel(
     indices,
     positions,
@@ -145,6 +154,19 @@ def prepare_qsa_gbsa_inputs(
     # The native sorter operates on the padded tile; masked stores let partial
     # logical widths share it. Tiny widths retain the compacting fallback.
     sort_complete_groups = sort_complete_groups and group_block >= 32
+    if sort_complete_groups and compact_indices.stride(1) != 1:
+        # Ascend sort misreads a strided load's buffer. Materialize only this
+        # uncommon layout; the standard contiguous decode path stays unchanged.
+        contiguous = torch.empty(compact_indices.shape, dtype=compact_indices.dtype, device=compact_indices.device)
+        _copy_qsa_compact_rows_kernel[(rows,)](
+            compact_indices,
+            contiguous,
+            *compact_indices.stride(),
+            WIDTH=compact_indices.shape[1],
+            BLOCK=triton.next_power_of_2(compact_indices.shape[1]),
+            num_warps=1,
+        )
+        compact_indices = contiguous
     _prepare_qsa_gbsa_rows_kernel[(rows,)](
         compact_indices,
         logical_positions,
