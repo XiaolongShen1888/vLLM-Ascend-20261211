@@ -54,7 +54,7 @@ PCP full-graph execution uses standard GBSA with its padded metadata.
 
 ### Production reachability and evidence scope
 
-At the reviewed main snapshot, `models/qwen4_exp/gbsa.py` calls standard GBSA preparation, and `models/qwen4_exp/lightning_indexer.py` calls packing without the optional K/V-store arguments. `models/qwen4_exp/qsa.py` calls `qsa_compress_groups_with_ratio` in both fused norm/RoPE/store and pooling-only modes; these calls use the default unmapped rows. The projection-quantization packet helper, standalone request-length preparation, optional compression source-row map, and combined pack/store interfaces have no production caller in this standalone change.
+At the reviewed main snapshot, `models/qwen4_exp/gbsa.py` calls standard GBSA preparation, and `models/qwen4_exp/lightning_indexer.py` calls packing without the optional K/V-store arguments. `models/qwen4_exp/qsa.py` calls `qsa_compress_groups_with_ratio` in both fused norm/RoPE/store and pooling-only modes; these calls use the default unmapped rows. These existing callers launch the row-program kernel, not the separate tiled `qsa_compress_norm_mrope_store` entry. The tiled entry, projection-quantization packet helper, standalone request-length preparation, optional compression source-row map, key/position cache-store helpers and combined pack/store interfaces have no production caller in this standalone change.
 
 Operator tests for those optional interfaces establish their local contracts only. They do not establish model integration, model latency/throughput, dataset accuracy, or whole-model startup/serving specialization counts. Those claims require matched model runs and a caller audit; successful graph replay alone is insufficient.
 
