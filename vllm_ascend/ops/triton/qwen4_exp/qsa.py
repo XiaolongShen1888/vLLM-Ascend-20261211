@@ -10,8 +10,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
 _FUSED_COMPRESS_RATIO = 4
-_COMPRESS_BLOCK_M_MEDIUM = 16
-_COMPRESS_BLOCK_M_LARGE = 32
+_COMPRESS_BLOCK_M = 16
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
 
 
@@ -1586,15 +1585,10 @@ def qsa_compress_norm_mrope_store(
     else:
         load_rope_positions = True
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
-    if rows < 1024:
-        # BLOCK_M=1 produces tensor<1x...> IR that the Ascend
-        # TritonToLinalg pass cannot materialize. Padding to the existing
-        # medium tile is semantics-preserving because row_mask guards tails.
-        block_m = _COMPRESS_BLOCK_M_MEDIUM
-    elif rows < 4096:
-        block_m = _COMPRESS_BLOCK_M_MEDIUM
-    else:
-        block_m = _COMPRESS_BLOCK_M_LARGE
+    # BLOCK_M=1 produces tensor<1x...> IR unsupported by Ascend lowering.
+    # A3 replay measurements favor 16 over 32 through 8192 rows; keep one
+    # tile rather than an unsupported crossover. row_mask guards the tails.
+    block_m = _COMPRESS_BLOCK_M
     _compress_qsa_groups_norm_mrope_store_kernel[(triton.cdiv(rows, block_m),)](
         raw_keys,
         raw_positions,
