@@ -54,9 +54,24 @@ PCP full-graph execution uses standard GBSA with its padded metadata.
 
 ### Production reachability and evidence scope
 
-At the reviewed main snapshot, `models/qwen4_exp/gbsa.py` calls standard GBSA preparation, and `models/qwen4_exp/lightning_indexer.py` calls packing without the optional K/V-store arguments. `models/qwen4_exp/qsa.py` calls `qsa_compress_groups_with_ratio` in both fused norm/RoPE/store and pooling-only modes; these calls use the default unmapped rows. These existing callers launch the row-program kernel, not the separate tiled `qsa_compress_norm_mrope_store` entry. The tiled entry, projection-quantization packet helper, standalone request-length preparation, optional compression source-row map, key/position cache-store helpers and combined pack/store interfaces have no production caller in this standalone change.
+Standalone main plus PR #24538 reaches standard GBSA preparation, pack-only selection, raw cache stores and the existing row-program compression entry. It does not contain the optional model callers supplied by PR #24537. This is a standalone/composed-tree distinction, not evidence that all added interfaces are unused across the five-PR series.
 
-Operator tests for those optional interfaces establish their local contracts only. They do not establish model integration, model latency/throughput, dataset accuracy, or whole-model startup/serving specialization counts. Those claims require matched model runs and a caller audit; successful graph replay alone is insufficient.
+The following audit uses PR #24537 at `a6a301453`, #24538 at `81eb53fb4`, #24539 at `906c4c6dd`, #24540 at `6d5512e42`, #24541 at `34b77e024`, and main at `482b1bf2e`:
+
+| Interface or path | Provider | Production consumer and conditions |
+| --- | --- | --- |
+| Dynamic-quant packet and prefix | #24538 `qsa_projection_quant.py` | #24537 `qsa.py`: shared-quant transaction and Indexer prefix reuse, subject to projection/dtype/layout and hotpath guards |
+| `prepare_qsa_lengths` | #24538 lengths module | #24537 `prepare_step_metadata`: prepares persistent compressed/residual lengths and query boundaries; falls back to existing Torch preparation when absent |
+| Joint raw or packed key/position store | #24538 `qsa.py` | #24537 Indexer cache update, through `_fused` aliases; requires the hotpath and a position cache |
+| Pack plus main K/V store | #24538 packing wrapper | #24537 `lightning_indexer.py`: passes K/V, caches, slots and optional source-row map when main-store inputs and hotpath are available |
+| Mapped row-program compression | #24538 existing compression entry extension | #24537 Indexer fallback passes `source_row_map` for packed PCP rows |
+| Segmented fused compression | #24539 `qsa_compressed_cache.py` | #24537 `try_qsa_compress_groups_norm_rope_store`, for eligible ratio-four inputs; this launches the segments kernel, not #24538's tiled kernel |
+| `qsa_compress_norm_mrope_store` tiled entry | #24538 | No production caller found in main or these five PR heads; retained as an explicitly tested alternative, with no model-performance attribution |
+| Standalone `qsa_store_kv_rows` | #24538 | No production caller found; distinct from the combined packing transaction above |
+
+PR #24537's `use_qsa_hotpath` requires A3/A5 and the projection, compressed-cache and RMSNorm/MRoPE modules supplied by #24538 and #24539. Merely applying #24537 plus #24538 therefore does not enable every path. PRs #24540/#24541 own GDN/model integration and MoE/HC work; neither supplies a direct caller for the two unconsumed interfaces above. Independent Git bases do not imply independent optimized runtime paths.
+
+Operator tests establish local contracts only. Static cross-PR caller evidence does not establish that a particular model configuration takes the branch, model latency/throughput, dataset accuracy, or whole-model startup/serving specialization counts. Those claims require an explicitly composed tree and matched model runs; successful graph replay alone is insufficient. The tiled alternative must not replace the established segments path without same-input correctness and performance evidence, including packed PCP layouts and graph replay.
 
 ### Bounded A3 sort comparison
 
