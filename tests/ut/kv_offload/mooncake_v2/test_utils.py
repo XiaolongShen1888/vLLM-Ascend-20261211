@@ -9,7 +9,6 @@ import pytest
 import torch
 import zmq
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
@@ -17,7 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     collect_configured_register_regions,
     ensure_zmq_recv,
     ensure_zmq_send,
-    get_kv_cache_transfer_dcp_size,
+    get_spec_dcp_rank,
     get_spec_dcp_size,
     group_concurrent_contiguous,
     split_if_not_byte_contiguous,
@@ -25,7 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     zmq_ctx,
 )
 
-from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec
+from .helpers import make_circular_spec, make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec
 
 
 @pytest.mark.parametrize("ordinary_dcp_size", [1, 2, 4])
@@ -33,15 +32,13 @@ from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec
 def test_spec_transfer_width_preserves_ordinary_dcp(ordinary_dcp_size, sharded):
     spec = replace(make_full_spec(), dcp_sharded=sharded)
     assert get_spec_dcp_size(spec, ordinary_dcp_size) == (ordinary_dcp_size if sharded else 1)
-    config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names=["opaque"], kv_cache_spec=spec)])
-    assert get_kv_cache_transfer_dcp_size(config, ordinary_dcp_size) == ordinary_dcp_size
+    assert get_spec_dcp_rank(spec, ordinary_dcp_rank=1, tp_rank=3) == 1
 
 
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("shared_group", [False, True])
 @pytest.mark.parametrize("sharded", [False, True])
-def test_transfer_width_follows_planned_specs_without_model_config(tp, enabled, shared_group, sharded):
+def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, sharded):
     span = 128 * tp
     full = make_full_spec(block_size=span)
     index = replace(
@@ -49,17 +46,15 @@ def test_transfer_width_follows_planned_specs_without_model_config(tp, enabled, 
         indexer_cp_size=tp if enabled else 1,
         dcp_sharded=sharded,
     )
-    specs = {"opaque_b": index, "opaque_a": full}
-    if shared_group:
-        group_spec = UniformTypeKVCacheSpecs(block_size=span, kv_cache_specs=specs)
-        groups = [KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec)]
-    else:
-        groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
-    config = SimpleNamespace(kv_cache_groups=groups)
-    assert get_kv_cache_transfer_dcp_size(config, 1) == (tp if enabled else 1)
     assert get_spec_dcp_size(full, 1) == 1
     assert get_spec_dcp_size(index, 1) == (tp if enabled else 1)
+    assert get_spec_dcp_rank(index, ordinary_dcp_rank=0, tp_rank=tp - 1) == (tp - 1 if enabled else 0)
     assert index.block_size == span and index.dcp_sharded is sharded
+
+
+@pytest.mark.parametrize("spec", [make_circular_spec(), make_sfa_indexer_spec(replication_size=4)])
+def test_transfer_width_keeps_circular_and_replicated_indexer_unsharded(spec):
+    assert get_spec_dcp_size(spec, 4) == 1
 
 
 def test_as_kv_cache_tensors_normalizes_supported_inputs() -> None:

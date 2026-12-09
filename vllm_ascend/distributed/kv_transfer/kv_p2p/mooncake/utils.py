@@ -23,8 +23,7 @@ from vllm import envs
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -39,19 +38,27 @@ KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
 
 def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int) -> int:
-    """Resolve sequence sharding without changing the scheduler spec."""
-    if isinstance(spec, AscendSFAIndexerCacheSpec) and spec.indexer_cp_size > 1:
-        return spec.indexer_cp_size
+    """Resolve per-layer sequence sharding without changing the scheduler spec.
+
+    Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
+    TP width applies only to the sharded Index K layers, not the connector.
+    """
+    if is_circular_kv_cache_spec(spec):
+        return 1
+    if isinstance(spec, AscendSFAIndexerCacheSpec):
+        # Replicated indexer pages already contain all sequence pieces.
+        if spec.sfa_dcp_replicated_indexer_size > 1:
+            return 1
+        if spec.indexer_cp_size > 1:
+            return spec.indexer_cp_size
     return ordinary_dcp_size if spec.dcp_sharded else 1
 
 
-def get_kv_cache_transfer_dcp_size(kv_cache_config: "KVCacheConfig", ordinary_dcp_size: int) -> int:
-    """Resolve transfer sharding from the planned cache specs."""
-    dcp_size = ordinary_dcp_size
-    for group in kv_cache_config.kv_cache_groups:
-        for spec in get_group_layer_layouts(group).values():
-            dcp_size = max(dcp_size, get_spec_dcp_size(spec, ordinary_dcp_size))
-    return dcp_size
+def get_spec_dcp_rank(spec: "KVCacheSpec", ordinary_dcp_rank: int, tp_rank: int) -> int:
+    """Indexer CP owns historical pages by TP rank; other layers use DCP."""
+    if isinstance(spec, AscendSFAIndexerCacheSpec) and spec.indexer_cp_size > 1:
+        return tp_rank
+    return ordinary_dcp_rank
 
 
 class MooncakeMetaserverClient:

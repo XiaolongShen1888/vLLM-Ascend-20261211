@@ -82,7 +82,7 @@ def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> Moon
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
     scheduler.pcp_size = 1
-    scheduler.spec_dcp_size = scheduler.dcp_size = 1
+    scheduler.dcp_size = 1
     scheduler.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     scheduler.group_block_size = [16]
     scheduler.group_unique_specs = [[make_full_spec()]]
@@ -586,7 +586,7 @@ def test_recving_thread_socket_pool_creates_once_and_reuses_by_endpoint(
 def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 1
-    scheduler.spec_dcp_size = scheduler.dcp_size = 1
+    scheduler.dcp_size = 1
     scheduler.num_speculative_tokens = 2
     scheduler.group_block_size = [16, 16]
     scheduler.group_unique_specs = [[make_full_spec()], [replace(make_mamba_spec(), num_speculative_blocks=2)]]
@@ -979,7 +979,7 @@ def test_set_worker_metadata_starts_only_one_producer_sending_thread(
     scheduler.tp_size = 2
     scheduler.pp_size = 1
     scheduler.pcp_size = 1
-    scheduler.spec_dcp_size = scheduler.dcp_size = 1
+    scheduler.dcp_size = 1
     scheduler.ascend_config.kvpp_config.size = 2
     created: list[MagicMock] = []
 

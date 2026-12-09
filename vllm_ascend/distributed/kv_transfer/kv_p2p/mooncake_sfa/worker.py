@@ -319,7 +319,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         local_num_heads = self.block_shapes[first_local_layer_index][0][0]
         remote_num_heads = remote_metadata.block_shapes[first_remote_layer_index][0][0]
         local_attention_dcp_size, remote_attention_dcp_size = self._get_attention_dcp_sizes(
-            spec, first_remote_layer_index, remote_metadata, remote_dcp_size
+            spec, first_remote_layer_index, remote_metadata
         )
         total_num_kv_heads = self._infer_total_num_kv_heads(
             local_num_kv_heads=local_num_heads,

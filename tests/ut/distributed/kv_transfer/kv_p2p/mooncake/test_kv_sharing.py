@@ -127,7 +127,7 @@ def make_worker(
     worker.vllm_config = make_vllm_config(sharing_targets)
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.spec_dcp_size = worker.dcp_size = 1
+    worker.dcp_size = 1
     worker.kv_cache_config = make_kv_cache_config(num_blocks, spec, caches)
     worker.engine_id, worker.te_rpc_port = engine_id, 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = BLOCK_SIZE, "127.0.0.1", 5000

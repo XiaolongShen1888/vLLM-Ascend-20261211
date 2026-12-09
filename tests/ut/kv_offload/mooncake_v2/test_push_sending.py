@@ -53,6 +53,7 @@ def descriptor(layer_name="model.layers.0.attn"):
         cp_kv_cache_interleave_size=4,
         num_blocks=100,
         layer_names=[layer_name],
+        layer_dcp_sizes=[1],
         layer_block_sizes=[4],
         group_indices=[0],
         kv_caches_base_addr=[[1000]],
@@ -81,6 +82,7 @@ def remote_metadata(pcp_size=1, tp_size=1, heads=2, *, layer_name="model.layers.
                 cp_kv_cache_interleave_size=4,
                 num_blocks=100,
                 layer_names=[layer_name],
+                layer_dcp_sizes=[1],
                 layer_block_sizes=[4],
                 group_indices=[0],
                 block_strides=[[heads * 16]],
@@ -164,7 +166,6 @@ def worker(monkeypatch, request):
         self.vllm_config = config
         self.pp_rank = self.pcp_rank = self.tp_rank = self.dcp_rank = 0
         self.pp_size = self.pcp_size = self.tp_size = self.dcp_size = 1
-        self.spec_dcp_size = 1
         self.side_channel_host = "127.0.0.1"
         self.handshake_port = 0
         self.kv_transfer_config = SimpleNamespace(
@@ -189,6 +190,7 @@ def worker(monkeypatch, request):
             self.transfer_metadata = replace(
                 self.transfer_metadata,
                 layer_names=names,
+                layer_dcp_sizes=[1] * len(names),
                 layer_block_sizes=[4, 4, 4],
                 group_indices=[0, 1, 0],
                 kv_caches_base_addr=[[1000], [2000], [3000]],
@@ -229,7 +231,7 @@ def worker(monkeypatch, request):
 
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_proxy_destinations_and_two_chunks(worker, monkeypatch, dcp):
-    worker.spec_dcp_size = worker.dcp_size = worker.tp_size = dcp
+    worker.dcp_size = worker.tp_size = dcp
     worker.kv_cache_specs[0].dcp_sharded = False
     worker.transfer_metadata.dcp_sharded[:] = [False]
     remote = replace(remote_metadata(tp_size=dcp), dcp_size=dcp)
@@ -645,7 +647,6 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
         self.tp_size = config.parallel_config.tensor_parallel_size
         self.pcp_size = config.parallel_config.prefill_context_parallel_size
         self.dcp_size = config.parallel_config.decode_context_parallel_size
-        self.spec_dcp_size = self.dcp_size
         self.dcp_rank = 0
         self.ascend_config = SimpleNamespace(kvpp_config=KVPPConfig.from_vllm_config(config))
         self.kv_transfer_config = SimpleNamespace(
@@ -813,6 +814,7 @@ def multi_cache_remote(worker):
     remote.metadata_by_pp_rank[0] = replace(
         pp,
         layer_names=worker.transfer_metadata.layer_names,
+        layer_dcp_sizes=[1] * len(worker.transfer_metadata.layer_names),
         layer_block_sizes=[4, 4, 4],
         group_indices=[1, 0, 1],
         block_strides=[[32], [32], [32]],
