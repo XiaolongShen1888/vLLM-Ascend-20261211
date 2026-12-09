@@ -45,6 +45,17 @@ def test_packed_store_rejects_mismatched_cache_pages(position_shape):
     torch.testing.assert_close(position_cache, position_before, rtol=0, atol=0)
 
 
+def test_packed_store_empty_payload_leaves_caches_unchanged():
+    key_backing, key_cache = _cache(128, torch.bfloat16, padded=True)
+    position_backing, position_cache = _cache(3, torch.int64, padded=True)
+    key_before, position_before = key_backing.clone(), position_backing.clone()
+    slots = torch.empty(0, dtype=torch.int64, device="npu")
+    payload = torch.empty((0, 67), dtype=torch.int32, device="npu")
+    qsa_store_packed_key_position_rows(key_cache, position_cache, slots, payload)
+    torch.testing.assert_close(key_backing, key_before, rtol=0, atol=0)
+    torch.testing.assert_close(position_backing, position_before, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("mapped", [False, True])
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("graph_mode", [False, True])

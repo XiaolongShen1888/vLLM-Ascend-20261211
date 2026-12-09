@@ -1356,7 +1356,7 @@ def qsa_store_packed_key_position_rows(
     if not (payload.device == key_cache.device == position_cache.device == slot_mapping.device):
         raise ValueError("QSA packed cache-store tensors must share one device")
 
-    key_rows = payload.view(torch.bfloat16).reshape(payload.shape[0], -1)
+    key_rows = payload.view(torch.bfloat16)
     slots = slot_mapping.reshape(-1)
     source_row_map, num_updates = _prepare_qsa_store_source_row_map(
         source_row_map,
