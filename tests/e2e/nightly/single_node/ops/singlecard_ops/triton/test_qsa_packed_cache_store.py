@@ -32,6 +32,19 @@ def _expected(backing, cache, values, slots, sources):
     return result
 
 
+@pytest.mark.parametrize("position_shape", [(2, 4, 1, 3), (3, 5, 1, 3)])
+def test_packed_store_rejects_mismatched_cache_pages(position_shape):
+    key_cache = torch.full((3, 4, 1, 128), -7, dtype=torch.bfloat16, device="npu")
+    position_cache = torch.full(position_shape, -7, dtype=torch.int64, device="npu")
+    key_before, position_before = key_cache.clone(), position_cache.clone()
+    slots = torch.tensor([0], dtype=torch.int64, device="npu")
+    payload = torch.zeros((1, 67), dtype=torch.int32, device="npu")
+    with pytest.raises(ValueError, match="share page count and page size"):
+        qsa_store_packed_key_position_rows(key_cache, position_cache, slots, payload)
+    torch.testing.assert_close(key_cache, key_before, rtol=0, atol=0)
+    torch.testing.assert_close(position_cache, position_before, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("mapped", [False, True])
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("graph_mode", [False, True])

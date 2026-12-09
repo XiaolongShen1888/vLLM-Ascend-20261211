@@ -1349,6 +1349,8 @@ def qsa_store_packed_key_position_rows(
         raise ValueError("QSA packed key cache must use [pages, page_size, 1, 128]")
     if position_cache.ndim != 4 or position_cache.shape[2:] != (1, 3):
         raise ValueError("QSA packed position cache must use [pages, page_size, 1, 3]")
+    if position_cache.shape[:2] != key_cache.shape[:2]:
+        raise ValueError("QSA packed key and position caches must share page count and page size")
     if key_cache.dtype != torch.bfloat16 or position_cache.dtype != torch.int64:
         raise ValueError("QSA packed cache dtypes must be BF16 and int64")
     if not (payload.device == key_cache.device == position_cache.device == slot_mapping.device):
