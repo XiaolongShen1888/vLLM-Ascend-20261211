@@ -339,7 +339,7 @@ def test_pcp_row_map_keeps_full_graph_padding_slots_as_destinations(monkeypatch)
     slots = torch.tensor([40, 41, 42, 43, -1, -1])
     stores = Mock()
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", stores)
-    key_cache, value_cache = object(), object()
+    key_cache, value_cache = torch.empty(1, 128, 1, 1), torch.empty(1, 128, 1, 1)
     qsa.AscendQSAImpl.do_kv_cache_update(
         object(),
         object(),
@@ -818,29 +818,42 @@ def test_pcp_indexer_projects_padding_for_collective_but_selects_only_live_queri
 
 
 @pytest.mark.parametrize("is_hnd", [False, True])
-def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd: bool) -> None:
+@pytest.mark.parametrize("mapped", [False, True])
+def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd: bool, mapped: bool) -> None:
     if is_hnd:
-        backing = torch.zeros(2, 2, 2, 4, 3)
+        backing = torch.zeros(2, 2, 2, 128, 3)
     else:
-        backing = torch.zeros(2, 2, 4, 2, 3)
-    cache = backing[:, 0]
-    slots = torch.tensor([5])
-    rows = torch.arange(1, 7, dtype=cache.dtype).view(1, 2, 3)
+        backing = torch.zeros(2, 2, 128, 2, 3)
+    key_cache, value_cache = backing[:, 0], backing[:, 1]
+    slots = torch.tensor([129, -1])
+    rows = torch.arange(1, 19, dtype=backing.dtype).view(3, 2, 3)
+    source_row_map = torch.tensor([2, 0]) if mapped else None
 
-    def store(cache_view, slot_mapping, flat_rows, *, is_hnd: bool = False):
+    def store(cache_view, slot_mapping, store_rows, row_map=None, *, is_hnd: bool = False):
+        if row_map is not None:
+            store_rows = store_rows.index_select(0, row_map)
+        valid = slot_mapping >= 0
+        valid_slots = slot_mapping[valid]
+        valid_rows = store_rows[: slot_mapping.numel()][valid]
         if is_hnd:
-            cache_view[slot_mapping // 4, :, slot_mapping % 4] = flat_rows
+            cache_view[valid_slots // 128, :, valid_slots % 128] = valid_rows
         else:
-            cache_view[slot_mapping // 4, slot_mapping % 4, :] = flat_rows
+            cache_view[valid_slots // 128, valid_slots % 128, :] = valid_rows
 
     monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
-    qsa._store_qsa_cache_rows(cache, slots, rows, is_hnd=is_hnd)
+    qsa.AscendQSAImpl.do_kv_cache_update(
+        object(), object(), rows, rows + 100, (key_cache, value_cache), slots, source_row_map=source_row_map
+    )
 
-    if is_hnd:
-        torch.testing.assert_close(cache[1, :, 1], rows[0])
-    else:
-        torch.testing.assert_close(cache[1, 1, :], rows[0])
-    assert not backing[:, 1].any()
+    expected = rows[2 if mapped else 0]
+    for cache, offset in [(key_cache, 0), (value_cache, 100)]:
+        if is_hnd:
+            torch.testing.assert_close(cache[1, :, 1], expected + offset)
+            cache[1, :, 1] = 0
+        else:
+            torch.testing.assert_close(cache[1, 1, :], expected + offset)
+            cache[1, 1, :] = 0
+    assert not backing.any()
 
 
 @pytest.mark.parametrize(

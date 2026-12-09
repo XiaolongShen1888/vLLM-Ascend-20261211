@@ -66,6 +66,16 @@ def test_union_gbsa_optional_output_abi(python_out):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa_union.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_run_union_gbsa"]
+    layout_source = source.with_name("gbsa.py")
+    layout_module = ast.parse(layout_source.read_text())
+    module.body.insert(
+        0,
+        next(
+            node
+            for node in layout_module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "resolve_qsa_kv_layout"
+        ),
+    )
     calls = []
 
     def legacy(query, *args, **kwargs):

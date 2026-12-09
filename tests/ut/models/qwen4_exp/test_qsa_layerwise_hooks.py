@@ -297,12 +297,12 @@ def test_joint_store_view_preserves_descriptor_storage_and_strides(monkeypatch, 
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     # Multiple owners share each descriptor block; keep the noncompact block
     # stride and nonzero value-cache offset when flattening the head dimension.
-    storage = torch.zeros(3, 2, 8, heads, 16, dtype=torch.bfloat16)
+    storage = torch.zeros(3, 2, 128, heads, 16, dtype=torch.bfloat16)
     key_cache, value_cache = storage[:, 0], storage[:, 1]
     key_view = qsa._qsa_cache_store_view(key_cache)
     value_view = qsa._qsa_cache_store_view(value_cache)
     for original, view in [(key_cache, key_view), (value_cache, value_view)]:
-        assert view.shape == (3, 8, 1, heads * 16)
+        assert view.shape == (3, 128, 1, heads * 16)
         assert view.untyped_storage().data_ptr() == original.untyped_storage().data_ptr()
         assert view.storage_offset() == original.storage_offset()
         assert view.stride(0) == original.stride(0)
@@ -315,6 +315,19 @@ def test_joint_store_view_preserves_descriptor_storage_and_strides(monkeypatch, 
 
 
 def test_joint_store_view_leaves_non_dense_heads_on_fallback():
-    cache = torch.zeros(3, 2, 8, 16).transpose(1, 2)
-    assert cache.shape == (3, 8, 2, 16)
+    cache = torch.zeros(3, 2, 128, 16).transpose(1, 2)
+    assert cache.shape == (3, 128, 2, 16)
     assert qsa._qsa_cache_store_view(cache) is cache
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_joint_store_view_leaves_hnd_on_fallback(monkeypatch, heads):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    storage = torch.zeros(3, 2, heads, 128, 16, dtype=torch.bfloat16)
+    key_cache, value_cache = storage[:, 0], storage[:, 1]
+    assert qsa._qsa_cache_store_view(key_cache) is key_cache
+    assert qsa._qsa_cache_store_view(value_cache) is value_cache
+    rows = torch.zeros(4, heads, 16, dtype=torch.bfloat16)
+    assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(
+        rows, rows, key_cache, value_cache, torch.arange(4), 4, None, False
+    )
