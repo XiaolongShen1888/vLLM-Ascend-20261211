@@ -5,10 +5,74 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 pytest.importorskip("vllm.v1.hisparse.backend")
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl  # noqa: E402
+from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState  # noqa: E402
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers  # noqa: E402
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState  # noqa: E402
+
+
+class _KDALayer(MambaBase):
+    def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
+        return ((2, 4), (4,))
+
+    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+        return (torch.float8_e4m3fn, torch.float32)
+
+    @property
+    def mamba_type(self):
+        return None
+
+
+@pytest.mark.parametrize(
+    ("model_state", "hisparse", "page_dtype"),
+    [
+        (AscendKimiModelState, True, torch.int8),
+        (AscendMambaHybridModelState, True, torch.float8_e4m3fn),
+        (AscendMambaHybridModelState, False, torch.int8),
+    ],
+)
+def test_hybrid_model_initializes_kda_state_views(monkeypatch, model_state, hisparse, page_dtype):
+    slab = torch.zeros(192, dtype=torch.uint8)
+    pages = slab.as_strided((3, 1, 1, 32), (64, 32, 32, 1), storage_offset=16).view(page_dtype)
+    allocated = {"raw": pages, "tuple": (torch.empty(1),), "list": [torch.empty(1)]}
+    layers = {name: _KDALayer() for name in allocated}
+    bind_kv_cache_to_layers(allocated, layers)
+    state = object.__new__(model_state)
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    group = SimpleNamespace(layer_names=[*layers, "connector_only"])
+    parent_views = []
+    monkeypatch.setattr(
+        MambaHybridModelState, "initialize_kv_cache", lambda *_: parent_views.append(layers["raw"].kv_cache)
+    )
+
+    state.initialize_kv_cache(
+        SimpleNamespace(kv_cache_groups=[group], hisparse_host_num_blocks=4 if hisparse else None), object()
+    )
+
+    assert len(parent_views) == 1 and parent_views[0] is layers["raw"].kv_cache
+    assert allocated["raw"] is pages
+    assert layers["tuple"].kv_cache is allocated["tuple"]
+    assert layers["list"].kv_cache is allocated["list"]
+    if not hisparse:
+        assert layers["raw"].kv_cache is pages
+        return
+
+    conv, recurrent = layers["raw"].kv_cache
+    assert conv.shape == (3, 2, 4) and conv.dtype == torch.float8_e4m3fn
+    assert recurrent.shape == (3, 4) and recurrent.dtype == torch.float32
+    conv[1].fill_(2)
+    recurrent[2].fill_(3)
+    expected = torch.zeros_like(slab)
+    expected_pages = expected.as_strided(pages.shape, pages.stride(), pages.storage_offset())
+    conv_bytes = conv[0].nbytes
+    expected_pages[1, 0, 0, :conv_bytes].view(conv.dtype).fill_(2)
+    expected_pages[2, 0, 0, conv_bytes : conv_bytes + recurrent[0].nbytes].view(recurrent.dtype).fill_(3)
+    torch.testing.assert_close(slab, expected)
 
 
 def test_cold_mixed_prefill_masks_padded_topk_during_capture():
