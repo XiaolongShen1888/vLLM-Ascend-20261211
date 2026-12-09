@@ -387,7 +387,10 @@ def pack_qsa_group_indices_npu(
         )
     elif out.shape != (block_indices.shape[0], output_width):
         raise ValueError("QSA compact selection output has an invalid shape")
-    fused_kv = all(t is not None for t in (key, value, key_cache, value_cache, slot_mapping))
+    kv_store_args = (key, value, key_cache, value_cache, slot_mapping)
+    fused_kv = all(t is not None for t in kv_store_args)
+    if any(t is not None for t in kv_store_args) and not fused_kv:
+        raise ValueError("QSA fused K/V stores require key, value, both caches and slot_mapping together")
     if not block_indices.shape[0] and not fused_kv:
         return out
     if fused_kv:

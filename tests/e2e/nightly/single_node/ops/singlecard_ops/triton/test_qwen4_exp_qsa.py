@@ -16,13 +16,25 @@ requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3
 
 
 @requires_a3
+@pytest.mark.parametrize("write_kv", [False, True])
 @torch.inference_mode()
-def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
+def test_qsa_pack_supports_non_power_of_two_output_width(write_kv) -> None:
     groups, ratio = 512, 4
     block_indices = torch.arange(groups, dtype=torch.int32).repeat(2, 1).npu()
     query_positions = torch.tensor([2048, 4094], dtype=torch.int64).npu()
     sequence_lengths = torch.tensor([4096, 4096], dtype=torch.int32).npu()
     token_to_req = torch.tensor([0, 1], dtype=torch.int32).npu()
+    kv = {}
+    if write_kv:
+        key = torch.arange(256, dtype=torch.bfloat16, device="npu").reshape(2, 128)
+        cache = torch.full((1, 3, 1, 128), -7, dtype=torch.bfloat16, device="npu")
+        kv = dict(
+            key=key,
+            value=key + 16,
+            key_cache=cache,
+            value_cache=cache.clone(),
+            slot_mapping=torch.tensor([0, 1], dtype=torch.int64, device="npu"),
+        )
 
     actual = pack_qsa_group_indices_npu(
         block_indices,
@@ -31,6 +43,7 @@ def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
         token_to_req,
         token_topk=2048,
         compress_ratio=ratio,
+        **kv,
     )
 
     expected = torch.full((2, groups + ratio - 1), -1, dtype=torch.int32)
@@ -39,6 +52,37 @@ def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
     expected[1, :512] = torch.arange(512, dtype=torch.int32)
     expected[1, 512:515] = torch.arange(4092, 4095, dtype=torch.int32)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    if write_kv:
+        for name in ("key", "value"):
+            expected_cache = torch.full((3, 128), -7, dtype=torch.bfloat16)
+            expected_cache[:2].copy_(kv[name].cpu())
+            torch.testing.assert_close(kv[name + "_cache"][0, :, 0].cpu(), expected_cache, rtol=0, atol=0)
+
+
+@requires_a3
+@pytest.mark.parametrize("missing", ["key", "value", "key_cache", "value_cache", "slot_mapping"])
+def test_qsa_pack_rejects_incomplete_kv_store(missing):
+    groups = torch.arange(512, dtype=torch.int32, device="npu")[None, :]
+    positions = torch.tensor([2048], dtype=torch.int64, device="npu")
+    lengths = torch.tensor([2049], dtype=torch.int32, device="npu")
+    requests = torch.zeros(1, dtype=torch.int32, device="npu")
+    key = torch.ones((1, 128), dtype=torch.bfloat16, device="npu")
+    key_cache = torch.full((1, 2, 1, 128), -7, dtype=torch.bfloat16, device="npu")
+    value_cache = key_cache.clone()
+    out = torch.full((1, 515), -9, dtype=torch.int32, device="npu")
+    snapshots = [tensor.clone() for tensor in (out, key_cache, value_cache)]
+    kv = dict(
+        key=key,
+        value=key,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        slot_mapping=torch.zeros(1, dtype=torch.int64, device="npu"),
+    )
+    kv[missing] = None
+    with pytest.raises(ValueError, match="both caches and slot_mapping together"):
+        pack_qsa_group_indices_npu(groups, positions, lengths, requests, 4, 2048, out=out, **kv)
+    for actual, before in zip((out, key_cache, value_cache), snapshots):
+        torch.testing.assert_close(actual, before, rtol=0, atol=0)
 
 
 @requires_a3
