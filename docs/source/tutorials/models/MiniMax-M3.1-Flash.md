@@ -194,8 +194,6 @@ For text-only deployment, `--limit-mm-per-prompt` can be omitted. For multimodal
 
 ### 5.1 Single-Node Online Deployment
 
-Enable Indexer DCP on a Decode instance with TP2 or TP4 using `--attention-config '{"indexer_decode_cp":true}'` and `--block-size 128`. Leave the option at its default of `false` on a dedicated Prefill producer. Ordinary attention DCP and PCP both stay at 1. The native planner can share or separate main KV and Index K tables. A logical Index K block spanning `S` tokens holds `S / (128 × TP)` local pages per rank. MooncakeConnectorV2 uses each layer's group and span. Its native NHD registration requires one main KV head per TP rank. Use TP4 on the Decode consumer for this model. Sharded Decode follows the installed CANN or device Triton score path. When supported, CANN returns local TopK indices and scores directly. See [PR #24194](https://github.com/vllm-project/vllm-ascend/pull/24194) for A3 validation and performance measurements.
-
 Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W4A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
 
 The examples enable graph execution for the target model on both platforms. A3 also enables DSpark draft graphs; 950DT products keep the draft eager. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration) for the platform-specific settings.

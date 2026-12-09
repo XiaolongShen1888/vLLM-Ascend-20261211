@@ -467,20 +467,26 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         # Mamba's distinct state-copy layout keeps its existing generic path.
         transfer_targets = self._create_transfer_targets(transfer_entries_by_spec)
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
-            self._append_sfa_spec_transfer_addresses(
-                spec_index=spec_index,
-                remote_pcp_rank=remote_pcp_rank,
-                remote_tp_rank=remote_tp_rank,
-                remote_pcp_size=remote_pcp_size,
-                remote_tp_size=remote_tp_size,
-                remote_dcp_size=remote_dcp_size,
-                transfer_entries_by_layer=transfer_entries_by_layer,
-                remote_metadata=remote_metadata,
-                src_list=src_list,
-                dst_list=dst_list,
-                length_list=length_list,
-                transfer_targets=transfer_targets,
-            )
+            # Match the base pull worker: isolate block/address caches by remote layer DCP size.
+            entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
+            for layer_pair, entries in transfer_entries_by_layer.items():
+                layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
+                entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
+            for entries in entries_by_dcp_size.values():
+                self._append_sfa_spec_transfer_addresses(
+                    spec_index=spec_index,
+                    remote_pcp_rank=remote_pcp_rank,
+                    remote_tp_rank=remote_tp_rank,
+                    remote_pcp_size=remote_pcp_size,
+                    remote_tp_size=remote_tp_size,
+                    remote_dcp_size=remote_dcp_size,
+                    transfer_entries_by_layer=entries,
+                    remote_metadata=remote_metadata,
+                    src_list=src_list,
+                    dst_list=dst_list,
+                    length_list=length_list,
+                    transfer_targets=transfer_targets,
+                )
 
         self._append_additional_reads(
             remote_metadata,
