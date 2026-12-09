@@ -231,7 +231,6 @@ def test_minimax_group_admission_prefix_reuse_and_recycling(tp):
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=block_size,
         scheduler_block_size=block_size,
     )

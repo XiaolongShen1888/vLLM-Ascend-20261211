@@ -42,6 +42,31 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataExecutor
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
+@pytest.mark.parametrize("actual,padded", [(4, 4), (3, 4), (0, 4), (0, 0)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_cache_row_gather_keeps_padding_and_restore_order(monkeypatch, actual, padded, strided):
+    rows = torch.arange(actual * 6, dtype=torch.float32).reshape(actual, 6)
+    if strided:
+        rows = rows[:, ::2]
+    restore = torch.arange(padded * 2 - 1, -1, -1)
+    metadata = SimpleNamespace(local_num_tokens_after_padding=padded, hidden_restore_idx=restore)
+    inputs = []
+
+    def gather(value, dim):
+        assert dim == 0 and value.is_contiguous()
+        inputs.append(value)
+        return torch.cat((value, value + 10))
+
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    result = dsa_v41_cp.AscendDSAV41PCPImpl._gather_cache_rows(rows, metadata)
+    reference = rows.new_zeros((padded, rows.shape[1]))
+    reference[:actual].copy_(rows)
+    expected = torch.cat((reference, reference + 10)).index_select(0, restore)
+    assert torch.equal(result, expected)
+    if actual == padded and rows.is_contiguous() and actual:
+        assert inputs[0].data_ptr() == rows.data_ptr()
+
+
 @pytest.mark.parametrize("pcp", [False, True])
 def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, pcp):
     config = {"pcp": pcp}
@@ -940,6 +965,12 @@ def runtime(builders, monkeypatch):
                 return torch.cat(rank_send_rows, dim=dim)
 
             monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+            monkeypatch.setattr(
+                dsa_v41_cp,
+                "all_gather_async",
+                lambda value, group: (group.all_gather(value, dim=0), None),
+            )
+            monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
             projector.reference_input = torch.zeros_like(peers[rank])
             projector.reference_input[: len(batch.local_ids)] = canonical[batch.local_ids]
             projector.peer_inputs = [peer.masked_fill((peer == 9999.0), 0) for peer in peers]
@@ -1196,6 +1227,8 @@ class TestPCPBatchLifecycle:
 
         def scatter(cache, slots, values):
             block_size = 8 if cache.data_ptr() == attn.dsa_attn.swa_cache_layer.kv_cache.data_ptr() else 4
+            if block_size == 8:
+                state.events.append("write_swa")
             valid = slots[:, 0] >= 0
             stores.append(int(valid.sum()))
             indices = slots[valid, 0].long() * block_size + slots[valid, 1]
@@ -1236,6 +1269,7 @@ class TestPCPBatchLifecycle:
         for scenario in ("prefill", "decode", "dummy", "mixed", "empty", "decode"):
             stores.clear()
             ring_steps.clear()
+            state.events.clear()
             batch, metadata = state.run(scenario)
             expected_live = 0 if scenario == "dummy" else len(batch.positions)
             expected_completed = 0 if scenario == "dummy" else int((batch.positions % 2 == 1).sum())
@@ -1245,6 +1279,10 @@ class TestPCPBatchLifecycle:
             )
             assert ring_steps == ([expected_local] if batch.local_ids else [])
             assert stores == [expected_live, expected_completed, expected_completed, expected_completed]
+            if scenario == "prefill" and overlap and not packed:
+                gather_positions = [i for i, event in enumerate(state.events) if event == "cache_gather"]
+                assert len(gather_positions) == 3
+                assert gather_positions[0] < state.events.index("write_swa") < gather_positions[1]
             assert compressor._ring_pooled.shape == (64, 2)
 
 

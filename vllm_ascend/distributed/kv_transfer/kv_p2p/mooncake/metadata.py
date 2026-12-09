@@ -4,6 +4,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -137,6 +138,11 @@ class MooncakePPTransferMetadata:
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
+
+    @cached_property
+    def layer_name_to_index(self) -> dict[str, int]:
+        """Local lookup cache for this immutable metadata snapshot; not a wire field."""
+        return {name: index for index, name in enumerate(self.layer_names)}
 
 
 @dataclass(frozen=True)
