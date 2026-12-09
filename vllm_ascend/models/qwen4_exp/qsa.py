@@ -832,7 +832,12 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.BLNHC, KVCacheLayout.LBNHC)
+        return (
+            KVCacheLayout.BLNHC,
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.BLHNC,
+            KVCacheLayout.LBHNC,
+        )
 
 
 class AscendQSAIndexerBackend(QSAIndexerBackend):
@@ -842,7 +847,12 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.BLNHC, KVCacheLayout.LBNHC)
+        return (
+            KVCacheLayout.BLNHC,
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.BLHNC,
+            KVCacheLayout.LBHNC,
+        )
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
@@ -866,8 +876,13 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
         return (shape,), (spec.dtype,)
 
     @staticmethod
-    def format_runtime_views(_spec: AttentionSpec, components: list[torch.Tensor]) -> torch.Tensor:
+    def format_runtime_views(spec: AttentionSpec, components: list[torch.Tensor]) -> torch.Tensor:
         (keys,) = components
+        # Indexer caches (raw_key_cache / compressed_key_cache) are single-head
+        # and downstream indexer kernels always consume [B, N, 1, D] views even
+        # when main QSA negotiates HND (BLHNC / LBHNC).
+        if keys.ndim == 4 and spec.num_kv_heads == 1 and keys.shape[2] != 1 and keys.shape[1] == 1:
+            keys = keys.transpose(1, 2)
         return keys
 
 
