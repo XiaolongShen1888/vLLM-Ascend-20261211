@@ -52,6 +52,28 @@ PCP full-graph execution uses standard GBSA with its padded metadata.
 
 ## Validation
 
+### Production reachability and evidence scope
+
+At the reviewed main snapshot, `models/qwen4_exp/gbsa.py` calls standard GBSA preparation, and `models/qwen4_exp/lightning_indexer.py` calls packing without the optional K/V-store arguments. `models/qwen4_exp/qsa.py` calls `qsa_compress_groups_with_ratio` in both fused norm/RoPE/store and pooling-only modes; these calls use the default unmapped rows. The projection-quantization packet helper, standalone request-length preparation, optional compression source-row map, and combined pack/store interfaces have no production caller in this standalone change.
+
+Operator tests for those optional interfaces establish their local contracts only. They do not establish model integration, model latency/throughput, dataset accuracy, or whole-model startup/serving specialization counts. Those claims require matched model runs and a caller audit; successful graph replay alone is insufficient.
+
+### Bounded A3 sort comparison
+
+An A3 operator-subchain experiment used BF16 Q/K/V, 4 query heads, 2 KV heads, head dimension 128, a 131072-token context and 512 shuffled selected groups. It included preparation, metadata, downstream GBSA and output copy, with identical inputs for sorting on/off. Both modes passed an independent dense FP32 reference in all three cases (100% mixed-tolerance pass rate; BF16 `atol=rtol=2^-6`, maximum absolute error below 0.001).
+
+| Decode rows | Sorting off | Sorting on | On/off latency change |
+| --- | --- | --- | --- |
+| 1 | 93.303 us | 97.224 us | +4.20% |
+| 4 | 147.219 us | 122.799 us | -16.59% |
+| 16 | 228.189 us | 182.414 us | -20.06% |
+
+These are NPUGraph-replay device-event medians: 10 calls per graph, 10 replays per sample, 12 alternating A/B rounds after warmup; per-case sample CV was below 0.7%. The single-row regression is retained rather than presented as a universal improvement. Eager dispatch measurements were approximately 0.45 ms in both modes and noisier; they do not establish a comparable improvement. Neither measurement is full-layer or model latency.
+
+Using a new private Triton cache and instrumenting the compiler entry, default sorted preparation for contiguous INT32 indices, 512 groups, 2 KV heads and table width 1024 produced two startup compilations across row counts 1/4/16. Twenty subsequent passes over those three shapes with changed index contents produced zero additional compilations. This bounded operator workload does not establish whole-model serving coverage or the variant count for other dtypes, layouts or model configurations.
+
+The experiment reused A3 native binaries with CANN 9.3.0.P253, Triton Ascend 3.6.0.post2, Torch 2.13.0 and torch-npu 2.13.0.post1. Matched model performance/dataset accuracy and new A5 evidence remain outstanding.
+
 Run CPU semantic coverage with:
 
 ```bash
