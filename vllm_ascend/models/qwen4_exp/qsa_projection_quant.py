@@ -78,9 +78,13 @@ def can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side) -> bool:
     output_alignment = 32
     if group_size != 32:
         return False
-    weights = tuple(getattr(layer, "weight", None) for layer in (main, side))
+    main_weight = getattr(main, "weight", None)
+    side_weight = getattr(side, "weight", None)
+    if not isinstance(main_weight, torch.Tensor) or not isinstance(side_weight, torch.Tensor):
+        return False
+    weights = (main_weight, side_weight)
     scales = tuple(getattr(layer, "weight_scale", None) for layer in (main, side))
-    if any(not isinstance(weight, torch.Tensor) or weight.ndim != 2 for weight in weights):
+    if any(weight.ndim != 2 for weight in weights):
         return False
     if any(weight.dtype != torch.float8_e4m3fn for weight in weights):
         return False
