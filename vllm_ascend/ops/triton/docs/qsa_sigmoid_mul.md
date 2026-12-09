@@ -52,7 +52,8 @@ custom-op schema declares `output` mutable; its fake implementation returns
   even NaNs in those rows must produce exact zero output. Gate is never modified.
 - Shape, layout and the Python row count are fixed during an individual graph
   capture. Input contents can change between replays. This interface does not
-  read a device-side dynamic token count.
+  read a device-side dynamic token count. Invoke the operator once for the
+  intended configuration before graph capture to complete its initial compilation.
 - Below 128 physical rows, use one row per program and
   `BLOCK_SIZE = next_power_of_2(width)` to retain decode parallelism. At 128 or
   more rows, dense inputs use flat 8192-element blocks, avoiding row-padding
@@ -98,15 +99,3 @@ registered custom op under fullgraph Dynamo tracing.
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/qwen4_exp/test_qsa_graph_gate_rows.py
 ```
-
-## Compilation and Warmup
-
-- `BLOCK_SIZE`, `BLOCK_ROWS` and `FLAT` determine the row/flat launch tiling.
-  `num_actual_tokens` and `rows` remain runtime values and use
-  `do_not_specialize` to avoid value-based variants.
-- Tensor dtype, alignment, strides, target and compiler options may produce
-  separate Triton specializations. Changing only tensor contents or launch grid
-  does not.
-- The first launch compiles each required specialization. The operator must be
-  invoked before graph capture for the captured configuration. This operator has
-  no explicit warmup-registry entry.
