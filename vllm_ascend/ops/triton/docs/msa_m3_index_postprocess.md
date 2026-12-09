@@ -32,13 +32,16 @@ the Index K cache page containing position `t` belongs to rank `(t // I) % TP`.
 The slot remapping kernel emits the local write slot on the owner and `-1` for
 padding or a nonowner.
 
-`build_local_index_pages(table, seq_lens, pages, logical, lengths, shards, rank, stripe)`
-reads the local Index K page IDs. Each local column `c` corresponds to global
+`build_index_decode_metadata` builds the local Index K page IDs and Decode
+context lengths while remapping the entire batch's slots in one launch, including
+Prefill slots in mixed batches. Batches without active Decode rows retain the
+independent `remap_index_slots` entry. Each local column `c` corresponds to global
 sparse page `((c // stripe) * shards + rank) * stripe + c % stripe`, where `stripe = I // 128`.
-It compacts complete nonnegative history pages in order into preallocated scoring buffers,
+The fused kernel compacts complete nonnegative history pages in order into preallocated scoring buffers,
 with padding values zero for physical pages and `-1` for logical IDs.
-`test_sharded_metadata_matches_eager_on_replay` checks integer values and stable addresses
-at page boundaries, with strided inputs and on replay with changed tables.
+`test_fused_index_decode_metadata_matches_torch_on_replay` checks integer values
+against an independent PyTorch oracle and stable addresses at page boundaries,
+with strided inputs, multiple local pages per block and changed replay inputs.
 
 With MiniMax Indexer decode CP enabled, a CANN package exposing fused TopK
 can score and select up to `topk` owner-local pages with `return_choice=2`.

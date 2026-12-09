@@ -71,7 +71,6 @@ from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
     build_index_decode_metadata,
-    build_local_index_pages,
     remap_index_slots,
 )
 from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
@@ -579,7 +578,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             decode_table = block_table[:active_decodes]
             decode_seq_lens = seq_lens[:active_decodes]
             local_pages = self._local_history_page_buffers(decode_table, decode_seq_lens) if sharded else None
-            fused_decode = sharded and active_decodes > 0 and num_prefills == 0
+            fused_decode = sharded and active_decodes > 0
             if _USE_ASCENDC_INDEX_SCORE_DECODE or sharded:
                 decode_context_lens = self.context_len_buffer[:active_decodes]
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
@@ -595,15 +594,6 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                     group_slots,
                     slot_mapping,
                     decode_query_len,
-                    self.index_page_shards,
-                    self.index_page_rank,
-                    self.pages_per_stripe,
-                )
-            elif local_pages is not None:
-                build_local_index_pages(
-                    decode_table,
-                    decode_seq_lens,
-                    *local_pages,
                     self.index_page_shards,
                     self.index_page_rank,
                     self.pages_per_stripe,

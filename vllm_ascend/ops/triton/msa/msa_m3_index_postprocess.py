@@ -56,58 +56,6 @@ def _write_local_index_pages(
     return count * PAGE_SIZE
 
 
-@triton.jit(do_not_specialize=["width", "rank"])
-def _build_local_index_pages(
-    table,
-    seq_lens,
-    pages,
-    logical,
-    lengths,
-    width,
-    row_stride,
-    col_stride,
-    seq_stride,
-    rank,
-    SHARDS: tl.constexpr,
-    STRIPE: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    row = tl.program_id(0)
-    seq_len = tl.load(seq_lens + row * seq_stride)
-    length = _write_local_index_pages(
-        table, pages, logical, seq_len, row, width, row_stride, col_stride, rank, SHARDS, STRIPE, PAGE_SIZE, TILE
-    )
-    tl.store(lengths + row, length)
-
-
-def build_local_index_pages(table, seq_lens, pages, logical, lengths, shards, rank, stripe):
-    """Compact complete owned history pages into preallocated contiguous graph buffers."""
-    rows, width = table.shape
-    if not rows:
-        return
-    if not width:
-        lengths.zero_()
-        return
-    # Bound the scan's on-chip storage for arbitrarily long contexts.
-    tile = min(triton.next_power_of_2(width), 256)
-    _build_local_index_pages[(rows,)](
-        table,
-        seq_lens,
-        pages,
-        logical,
-        lengths,
-        width,
-        *table.stride(),
-        seq_lens.stride(0),
-        rank,
-        shards,
-        stripe,
-        _SPARSE_BLOCK_SIZE,
-        tile,
-    )
-
-
 @triton.jit
 def _write_index_slots(
     source, output, count, rank, tile_id, SHARDS: tl.constexpr, BLOCK: tl.constexpr, TILE: tl.constexpr
@@ -185,7 +133,7 @@ def _build_index_decode_metadata(
 def build_index_decode_metadata(
     table, seq_lens, pages, logical, lengths, context_lens, slots, local_slots, query_len, shards, rank, stripe
 ):
-    """Prepare sharded Index K metadata for a uniform Decode batch."""
+    """Prepare uniform Decode rows and remap all slots, including Prefill and padding."""
     rows, width = table.shape
     slot_tile = 256
     _build_index_decode_metadata[(rows + triton.cdiv(slots.numel(), slot_tile),)](

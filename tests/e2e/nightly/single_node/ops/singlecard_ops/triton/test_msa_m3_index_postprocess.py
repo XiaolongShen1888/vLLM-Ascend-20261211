@@ -11,22 +11,25 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
     build_index_decode_metadata,
-    build_local_index_pages,
     index_decode_topk_fused,
     remap_index_slots,
 )
 
 
-@pytest.mark.parametrize(("width", "stride"), [(0, 2), (17, 2), (1032, 1), (1032, 2), (4099, 2)])
+@pytest.mark.parametrize(
+    ("width", "stride", "query_len"), [(0, 2, 8), (17, 2, 1), (1032, 1, 8), (1032, 2, 8), (4099, 2, 8)]
+)
 @pytest.mark.parametrize(("shards", "rank"), [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @pytest.mark.parametrize("stripe", [1, 2])
+@pytest.mark.parametrize("n", [1, 2])
 @torch.inference_mode()
-def test_sharded_metadata_matches_eager_on_replay(width, stride, shards, rank, stripe):
+def test_fused_index_decode_metadata_matches_torch_on_replay(width, stride, query_len, shards, rank, stripe, n):
     page_size = 128
-    lengths = torch.tensor([0, 1, 128, 129, width * page_size + 1, width * page_size + 1], dtype=torch.int32)
+    lengths = torch.tensor([0, 1, 128, 129, width * n * shards * page_size + 1, 131080], dtype=torch.int32)
     if stride == 1:
         lengths = lengths[1:]  # Five requests per DP at C20.
     rows = len(lengths)
@@ -35,43 +38,108 @@ def test_sharded_metadata_matches_eager_on_replay(width, stride, shards, rank, s
     table[-2] = shards * torch.arange(width) + rank
     device_table = torch.empty((rows, width * stride), device="npu", dtype=table.dtype)[:, ::stride]
     device_lengths = torch.empty(rows * stride, device="npu", dtype=lengths.dtype)[::stride]
-    pages, logical = (torch.empty((rows, width), device="npu", dtype=table.dtype) for _ in range(2))
+    builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
+    builder.max_decode_reqs = rows
+    builder.index_page_offsets = torch.arange(n, dtype=table.dtype, device="npu")
+    builder.expanded_index_tables = {}
+    pages, logical = (torch.empty((rows, width * n), device="npu", dtype=table.dtype) for _ in range(2))
     local_lengths = torch.empty_like(device_lengths)
+    contexts = torch.empty_like(local_lengths)
+    # Decode slots followed by a long Prefill suffix and graph padding. The
+    # slot grid must cover the whole batch independently of the Decode rows.
+    span = page_size * shards * n
+    positions = torch.arange(rows * query_len + 517)
+    slots = (positions // span + 7) * span + positions % span
+    slots[::37] = -1
+    slots = torch.cat((slots, torch.full((257,), -1))).to(torch.int64 if stride == 2 else torch.int32)
+    device_slots = slots.npu()
+    local_slots = torch.empty_like(device_slots, dtype=torch.int64)
 
     def upload():
         device_table.copy_(table)
         device_lengths.copy_(lengths)
 
     def build():
-        build_local_index_pages(device_table, device_lengths, pages, logical, local_lengths, shards, rank, stripe)
+        local_table = builder._local_index_block_table(device_table)
+        build_index_decode_metadata(
+            local_table,
+            device_lengths,
+            pages,
+            logical,
+            local_lengths,
+            contexts,
+            device_slots,
+            local_slots,
+            query_len,
+            shards,
+            rank,
+            stripe,
+        )
+        return local_table
 
     def check():
-        cols = torch.arange(width, dtype=torch.int32)
-        global_page = (cols // stripe * shards + rank) * stripe + cols % stripe
-        expanded = (table[:, :, None] * shards + torch.arange(shards)).flatten(1)
-        restored = expanded[:, ::shards] // shards
-        owned = (global_page < (lengths[:, None] - 1) // page_size) & (restored >= 0)
-        order = torch.where(owned, cols, cols + width).sort(dim=1).indices
-        valid = owned.gather(1, order)
-        assert torch.equal(pages.cpu(), torch.where(valid, restored.gather(1, order), 0))
-        assert torch.equal(logical.cpu(), torch.where(valid, global_page[order], -1))
-        assert torch.equal(local_lengths.cpu(), owned.sum(1, dtype=lengths.dtype) * page_size)
+        # Enumerate global history pages and native blocks, independently of
+        # the production compaction and slot-remapping implementations.
+        expected_pages = torch.zeros((rows, width * n), dtype=table.dtype)
+        expected_logical = torch.full_like(expected_pages, -1)
+        expected_lengths = torch.zeros_like(lengths)
+        for row, length in enumerate(lengths.tolist()):
+            owned = []
+            for page in range(max(0, length - 1) // page_size):
+                if page // stripe % shards != rank:
+                    continue
+                column = page // (shards * stripe) * stripe + page % stripe
+                block, offset = divmod(column, n)
+                if block < width and table[row, block] >= 0:
+                    owned.append((int(table[row, block]) * n + offset, page))
+            if owned:
+                selected = torch.tensor(owned, dtype=table.dtype)
+                expected_pages[row, : len(owned)] = selected[:, 0]
+                expected_logical[row, : len(owned)] = selected[:, 1]
+            expected_lengths[row] = len(owned) * page_size
+        expected_slots = torch.full_like(slots, -1, dtype=torch.int64)
+        block, offset = slots.long() // span, slots.long() % span
+        owned = (slots >= 0) & (offset // page_size % shards == rank)
+        expected_slots[owned] = (
+            block[owned] * n * page_size + offset[owned] // (page_size * shards) * page_size + offset[owned] % page_size
+        )
+        for actual, expected in (
+            (pages, expected_pages),
+            (logical, expected_logical),
+            (local_lengths, expected_lengths),
+            (contexts, lengths - query_len),
+            (local_slots, expected_slots),
+        ):
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
     upload()
-    build()
+    local_table = build()
     check()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         build()
-    buffers = (device_table, pages, logical, local_lengths)
+    buffers = (
+        device_table,
+        local_table,
+        device_lengths,
+        device_slots,
+        pages,
+        logical,
+        local_lengths,
+        contexts,
+        local_slots,
+    )
     pointers = [buf.data_ptr() for buf in buffers]
-    for length in (129, width * shards * page_size + 1):
+    for length in (129, width * n * shards * page_size + 1):
         lengths.fill_(length)
         table.copy_(table.flip([1]) + 1)
+        slots.copy_(torch.where(slots >= 0, slots + page_size, slots))
+        device_slots.copy_(slots)
         upload()
         graph.replay()
         check()
         assert [buf.data_ptr() for buf in buffers] == pointers
+        assert builder._local_index_block_table(device_table).data_ptr() == local_table.data_ptr()
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)] + [(8, 7), (16, 15)])
@@ -145,54 +213,6 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
         live_tables = tables.gather_block_tables(req, 1)
         live_slots = tables.slot_mappings
         assert [x.data_ptr() for x in (live_tables[-1], live_slots[0], local_slots, cache)] == ptrs
-
-
-@pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
-@torch.inference_mode()
-def test_fused_index_decode_metadata_matches_split_kernels_on_replay(shards, rank):
-    rows = 4 if shards == 2 else 7
-    width = 132096 // (128 * shards) + 1
-    query_len = 8
-    rng = torch.Generator().manual_seed(318)
-    table = torch.randint(-1, 2800, (rows, width), dtype=torch.int32, generator=rng).npu()
-    seq_lens = torch.linspace(8, 131080, rows).int().npu()
-    slot_ids = torch.arange(rows * query_len, dtype=torch.int32)
-    slots = torch.cat((slot_ids * 128 + 127, torch.full((257,), -1, dtype=slot_ids.dtype))).npu()
-    pages, logical = torch.empty_like(table), torch.empty_like(table)
-    lengths, contexts = torch.empty_like(seq_lens), torch.empty_like(seq_lens)
-    local_slots = torch.empty_like(slots, dtype=torch.int64)
-    buffers = (table, seq_lens, slots, pages, logical, lengths, contexts, local_slots)
-    pointers = [b.data_ptr() for b in buffers]
-
-    def build():
-        build_index_decode_metadata(
-            table, seq_lens, pages, logical, lengths, contexts, slots, local_slots, query_len, shards, rank, 1
-        )
-
-    expected_pages, expected_logical = torch.empty_like(table), torch.empty_like(table)
-    expected_lens, expected_slots = torch.empty_like(lengths), torch.empty_like(local_slots)
-    build()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        build()
-
-    for offset in (0, 128, 256):
-        table.copy_(table.flip(1))
-        seq_lens.add_(offset)
-        slots[1 : rows * query_len : 2].add_(offset)
-        graph.replay()
-        build_local_index_pages(table, seq_lens, expected_pages, expected_logical, expected_lens, shards, rank, 1)
-        remap_index_slots(slots, expected_slots, shards, rank)
-        for actual, expected in (
-            (pages, expected_pages),
-            (logical, expected_logical),
-            (lengths, expected_lens),
-            (contexts, seq_lens - query_len),
-            (local_slots, expected_slots),
-        ):
-            assert torch.equal(actual.cpu(), expected.cpu())
-        assert (local_slots[rows * query_len :] == -1).all()
-        assert [b.data_ptr() for b in buffers] == pointers
 
 
 @pytest.mark.parametrize("topk", [16, 24])

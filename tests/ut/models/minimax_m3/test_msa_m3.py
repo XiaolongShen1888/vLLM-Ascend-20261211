@@ -955,6 +955,94 @@ def test_indexer_metadata_builder(batch_spec: BatchSpec) -> None:
             assert rebuilt.prefill.start_loc.data_ptr() == metadata.prefill.start_loc.data_ptr()
 
 
+@pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("cann", [False, True])
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,split",
+    [
+        ([131, 259], [8, 8], (2, 0, 16, 0)),
+        ([131, 259, 513], [8, 8, 257], (2, 1, 16, 257)),
+        ([513], [257], (0, 1, 0, 257)),
+        ([131, 0], [8, 8], (2, 0, 8, 0)),
+        ([0], [8], (1, 0, 0, 0)),
+        ([0, 513], [0, 257], (1, 1, 0, 257)),
+    ],
+    ids=["decode", "mixed", "prefill", "padded_decode", "zero_decode", "zero_decode_prefill"],
+)
+def test_sharded_indexer_metadata_routes_fusion_and_preserves_buffers(
+    monkeypatch, tp, rank, n, cann, seq_lens, query_lens, split
+):
+    device = torch.device("cpu")
+    config = _make_vllm_config()
+    config.scheduler_config.max_num_seqs = 4
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.cp_kv_cache_interleave_size = 128
+    monkeypatch.setattr(msa_m3_module, "get_minimax_indexer_cp_size", lambda _: tp)
+    monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", False)
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_DECODE", cann)
+    monkeypatch.setattr(msa_m3_module, "split_decodes_and_prefills", lambda *a, **k: split)
+    fused, remap = MagicMock(), MagicMock()
+    monkeypatch.setattr(msa_m3_module, "build_index_decode_metadata", fused)
+    monkeypatch.setattr(msa_m3_module, "remap_index_slots", remap)
+    span = 128 * tp * n
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=span, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, indexer_cp_size=tp
+    )
+    builder = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["layer0.attn.index_cache"], config, device)
+    common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
+    common.num_actual_tokens = split[2] + split[3]
+    common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
+    active = split[2] // 8
+    addresses = None
+    for step in range(2):
+        fused.reset_mock()
+        remap.reset_mock()
+        common.block_table_tensor.add_(step)
+        metadata = builder.build(0, common)
+        assert metadata.num_decodes == active and metadata.num_prefills == split[1]
+        assert metadata.num_actual_tokens == common.num_actual_tokens
+        buffers = [metadata.slot_mapping, builder.context_len_buffer]
+        if metadata.prefill is not None:
+            buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]
+        if active:
+            fused.assert_called_once()
+            remap.assert_not_called()
+            table, lengths, pages, logical, local_lengths, contexts, slots, output, qlen, shards, owner, stripe = (
+                fused.call_args.args
+            )
+            # Check wiring and table expansion here; real kernels are compared
+            # with an independent PyTorch oracle in the NPU replay test.
+            expected = torch.tensor(
+                [[b * n + j for b in row for j in range(n)] for row in common.block_table_tensor[:active].tolist()],
+                dtype=torch.int32,
+            )
+            torch.testing.assert_close(table, expected, rtol=0, atol=0)
+            assert torch.equal(lengths, common.seq_lens[:active])
+            assert slots is common.slot_mapping and output is metadata.slot_mapping
+            assert (qlen, shards, owner, stripe) == (8, tp, rank, 1)
+            assert metadata.decode is not None and metadata.decode.local_pages is not None
+            assert all(
+                actual is supplied
+                for actual, supplied in zip(metadata.decode.local_pages, (pages, logical, local_lengths))
+            )
+            assert metadata.decode.context_lens is contexts
+            buffers += [table, pages, logical, local_lengths, contexts]
+            buffers.append(metadata.decode.cu_seqlens_q)
+            if metadata.decode.start_loc is not None:
+                buffers.append(metadata.decode.start_loc)
+        else:
+            fused.assert_not_called()
+            remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+            if split[0]:
+                assert metadata.decode is not None and metadata.decode.seq_lens.numel() == 0
+                assert all(t.numel() == 0 for t in metadata.decode.local_pages)
+        pointers = [t.data_ptr() for t in buffers]
+        assert addresses is None or pointers == addresses
+        addresses = pointers
+
+
 def test_sparse_metadata_builder_fia_padded_dummy_request(mock_gbsa_ops) -> None:
     """FIA mixed-batch padding can append a dummy request beyond max_num_seqs."""
     device = torch.device("cpu")
