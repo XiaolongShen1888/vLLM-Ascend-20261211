@@ -85,7 +85,7 @@ from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .cache_config import is_qsa_hisparse_enabled
 from .capabilities import use_qsa_hotpath
-from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention, resolve_qsa_kv_layout
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 
 try:
@@ -292,7 +292,12 @@ def _qsa_cache_store_view(cache: torch.Tensor) -> torch.Tensor:
     Leave incompatible layouts unchanged so the joint-store eligibility check
     selects the existing fallback rather than materializing a contiguous cache.
     """
-    if cache.ndim == 4 and cache.shape[2] > 1 and cache.stride(2) == cache.shape[3] * cache.stride(3):
+    if (
+        cache.ndim == 4
+        and cache.shape[1] == GBSA_PAGE_SIZE
+        and cache.shape[2] > 1
+        and cache.stride(2) == cache.shape[3] * cache.stride(3)
+    ):
         return cache.view(cache.shape[0], cache.shape[1], 1, -1)
     return cache
 
@@ -302,14 +307,18 @@ def _store_qsa_cache_rows(
     slot_mapping: torch.Tensor,
     rows: torch.Tensor,
     source_row_map: torch.Tensor | None = None,
+    *,
+    is_hnd: bool = False,
 ) -> None:
     """Store rows with the fused kernel without compacting a strided cache."""
-    if cache.shape[2] > 1:
-        # A QSA page keeps each token's KV heads adjacent in memory.
-        cache = cache.view(cache.shape[0], cache.shape[1], 1, -1)
-        rows = rows.flatten(1)
     flat_slots = slot_mapping.reshape(-1)
-    if source_row_map is None:
+    if is_hnd:
+        # HND uses the main store ABI. Restore logical rows before the store
+        # when the optional PCP consumer supplied a deferred row mapping.
+        if source_row_map is not None:
+            rows = rows.index_select(0, source_row_map)
+        qsa_store_cache_rows_fused(cache, flat_slots, rows, is_hnd=True)
+    elif source_row_map is None:
         qsa_store_cache_rows_fused(cache, flat_slots, rows)
     else:
         qsa_store_cache_rows_fused(cache, flat_slots, rows, source_row_map)
@@ -893,14 +902,16 @@ class AscendQSAImpl(AttentionImplBase[Any]):
     ) -> None:
         del layer
         key_cache, value_cache = kv_cache
+        is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
+        store_kwargs = {"is_hnd": True} if is_hnd else {}
         key_store_args = (key_cache, slot_mapping, key)
         value_store_args = (value_cache, slot_mapping, value)
         if source_row_map is None:
-            _store_qsa_cache_rows(*key_store_args)
-            _store_qsa_cache_rows(*value_store_args)
+            _store_qsa_cache_rows(*key_store_args, **store_kwargs)
+            _store_qsa_cache_rows(*value_store_args, **store_kwargs)
         else:
-            _store_qsa_cache_rows(*key_store_args, source_row_map)
-            _store_qsa_cache_rows(*value_store_args, source_row_map)
+            _store_qsa_cache_rows(*key_store_args, source_row_map, **store_kwargs)
+            _store_qsa_cache_rows(*value_store_args, source_row_map, **store_kwargs)
 
     def forward(  # type: ignore[misc]
         self,
