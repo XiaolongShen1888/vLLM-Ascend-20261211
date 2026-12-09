@@ -64,10 +64,12 @@ def _prepare_qsa_gbsa_rows_kernel(
         # Restore the locality contract from PR #23760. GBSA consumes the
         # same selected set in either order, but monotonically increasing
         # logical groups make its KV reads substantially more cache-friendly.
-        key_bits = tl.where(valid, group + 0x00800000, 0x7F000000)
+        SORT_NORMAL_BIAS = 0x00800000  # Smallest normal FP32 bit pattern; avoids subnormal keys.
+        SORT_INVALID_BITS = 0x7F000000  # Large finite FP32 key; places invalid lanes last.
+        key_bits = tl.where(valid, group + SORT_NORMAL_BIAS, SORT_INVALID_BITS)
         keys = key_bits.to(tl.float32, bitcast=True)
         ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
-        ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - 0x00800000
+        ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - SORT_NORMAL_BIAS
         packed = tl.where(columns < count, ordered, -1)
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
