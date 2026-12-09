@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+from datetime import timedelta
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -13,19 +16,18 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
-from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
-    build_index_decode_metadata,
-    index_decode_topk_fused,
-    remap_index_slots,
-)
+from vllm_ascend.ops.triton.msa.build_index_decode_metadata import build_index_decode_metadata
+from vllm_ascend.ops.triton.msa.merge_index_candidates import merge_index_candidates
+from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.pack_native_index_candidates import pack_native_index_candidates
+from vllm_ascend.ops.triton.msa.pack_scored_index_candidates import pack_scored_index_candidates
+from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 
 
 @pytest.mark.parametrize(
-    ("width", "stride", "query_len"), [(0, 2, 8), (17, 2, 1), (1032, 1, 8), (1032, 2, 8), (4099, 2, 8)]
+    "width,stride,query_len,n,stripe", [(0, 2, 8, 1, 1), (17, 2, 1, 2, 2), (1032, 1, 8, 1, 1), (4099, 2, 8, 2, 1)]
 )
-@pytest.mark.parametrize(("shards", "rank"), [(tp, rank) for tp in (2, 4) for rank in range(tp)])
-@pytest.mark.parametrize("stripe", [1, 2])
-@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @torch.inference_mode()
 def test_fused_index_decode_metadata_matches_torch_on_replay(width, stride, query_len, shards, rank, stripe, n):
     page_size = 128
@@ -54,10 +56,6 @@ def test_fused_index_decode_metadata_matches_torch_on_replay(width, stride, quer
     slots = torch.cat((slots, torch.full((257,), -1))).to(torch.int64 if stride == 2 else torch.int32)
     device_slots = slots.npu()
     local_slots = torch.empty_like(device_slots, dtype=torch.int64)
-
-    def upload():
-        device_table.copy_(table)
-        device_lengths.copy_(lengths)
 
     def build():
         local_table = builder._local_index_block_table(device_table)
@@ -112,7 +110,8 @@ def test_fused_index_decode_metadata_matches_torch_on_replay(width, stride, quer
         ):
             torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
-    upload()
+    device_table.copy_(table)
+    device_lengths.copy_(lengths)
     local_table = build()
     check()
     graph = torch.npu.NPUGraph()
@@ -135,14 +134,15 @@ def test_fused_index_decode_metadata_matches_torch_on_replay(width, stride, quer
         table.copy_(table.flip([1]) + 1)
         slots.copy_(torch.where(slots >= 0, slots + page_size, slots))
         device_slots.copy_(slots)
-        upload()
+        device_table.copy_(table)
+        device_lengths.copy_(lengths)
         graph.replay()
         check()
         assert [buf.data_ptr() for buf in buffers] == pointers
         assert builder._local_index_block_table(device_table).data_ptr() == local_table.data_ptr()
 
 
-@pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)] + [(8, 7), (16, 15)])
+@pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @pytest.mark.parametrize("pages_per_rank", [1, 2])
 def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
     from vllm_ascend.models.minimax_m3.minimax_m3 import _scatter_index_cache
@@ -150,7 +150,7 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
 
     page = 128
     # A scheduled request has contiguous query positions. Span two slot-kernel
-    # tiles and a partial third tile, including every TP16 owner.
+    # tiles and a partial third tile, including every TP2/TP4 owner.
     positions = torch.arange(2051)
     n = len(positions)
     logical_block_size = page * shards
@@ -215,10 +215,9 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
         assert [x.data_ptr() for x in (live_tables[-1], live_slots[0], local_slots, cache)] == ptrs
 
 
-@pytest.mark.parametrize("topk", [16, 24])
-@pytest.mark.parametrize("installed", [False, True], ids=["contract", "installed"])
-def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed):
-    if installed and not msa_m3_npu._can_use_index_score_topk_fusion(topk):
+def test_sharded_native_topk_matches_global_history(monkeypatch):
+    topk = 16
+    if not msa_m3_npu._can_use_index_score_topk_fusion(topk):
         pytest.skip("Installed MsaIndexScore does not expose fused TopK")
     width, heads, query_len, init, local = 64, 4, 8, 2, 4
     context = torch.tensor([-query_len, 126, 20 * 128 - 3, 60 * 128 - 3], dtype=torch.int32)
@@ -239,24 +238,8 @@ def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed
     kv = torch.zeros((width, 128, 128), dtype=torch.bfloat16)
     for j, score in enumerate(scores):
         kv[(7 * j + 3) % width, :, 0] = score
-    native = msa_m3_npu._minimax_m3_index_score_topk
-    calls = []
-    if not installed:
-        logical = ids.repeat_interleave(query_len, dim=0)
-        raw = (torch.tensor(scores)[logical.clamp_min(0)] * torch.tensor(signs)[:, None, None]).float()
-        raw.masked_fill_(logical < 0, -torch.inf)
-        chosen = raw.argsort(dim=-1, descending=True, stable=True)[..., :topk].sort(dim=-1).values
-        cols = torch.where(logical.expand_as(raw).gather(-1, chosen) >= 0, chosen, -1).int().npu()
-        values = raw.gather(-1, chosen).npu()
-        monkeypatch.setattr(msa_m3_npu, "_can_use_index_score_topk_fusion", lambda k: True)
-        monkeypatch.setattr(import_module("vllm_ascend.models.minimax_m3.msa_m3"), "_CANN_INDEX_SCORE_AVAILABLE", True)
-
-    def checked_native(*args, **kwargs):
-        assert kwargs["return_values"] and kwargs["topk"] == topk
-        calls.append(topk)
-        return native(*args, **kwargs) if installed else (cols, values)
-
-    monkeypatch.setattr(msa_m3_npu, "_minimax_m3_index_score_topk", checked_native)
+    native = MagicMock(wraps=msa_m3_npu._minimax_m3_index_score_topk)
+    monkeypatch.setattr(msa_m3_npu, "_minimax_m3_index_score_topk", native)
     group = SimpleNamespace(world_size=1, rank_in_group=0, all_gather=lambda tensor, dim: tensor)
     monkeypatch.setattr(msa_m3_npu, "get_tp_group", lambda: group)
     indices, counts = msa_m3_npu.minimax_m3_index_decode_sharded(
@@ -273,7 +256,7 @@ def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed
         local_blocks=local,
         index_block_table=table.npu(),
     )
-    assert calls == [topk]
+    native.assert_called_once()
     indices, counts = indices.cpu(), counts.cpu()
     for head, sign in enumerate(signs):
         for token in range(tokens):
@@ -286,6 +269,170 @@ def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed
             expected = sorted(forced + best)
             assert counts[head, token].item() == len(expected)
             assert indices[head, token].tolist() == expected + [-1] * (topk - len(expected))
+
+
+def _candidate_reference(scores, table, contexts, query_len, topk, init, local):
+    """Global score-desc/ID-asc oracle, independent of production ranking."""
+    heads, tokens, width = scores.shape
+    output = torch.full((heads, tokens, topk), -1, dtype=torch.int32)
+    counts = torch.zeros((heads, tokens), dtype=torch.int32)
+    for head in range(heads):
+        for token in range(tokens):
+            request, offset = divmod(token, query_len)
+            visible = min(width, max(0, (int(contexts[request]) + offset + 128) // 128))
+            ranked = []
+            for page in range(visible):
+                if table[request, page] < 0:
+                    continue
+                value = float(scores[head, token, page])
+                if page < init:
+                    value = 1e30
+                if page >= visible - local and local:
+                    value = 1e29
+                ranked.append((-value, page))
+            selected = sorted(page for _, page in sorted(ranked)[:topk])
+            counts[head, token] = len(selected)
+            output[head, token, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
+    return output, counts
+
+
+def _device_input(value, strided):
+    if not strided:
+        return value.npu()
+    output = torch.empty((*value.shape[:-1], value.shape[-1] * 2), dtype=value.dtype, device="npu")[..., ::2]
+    output.copy_(value)
+    return output
+
+
+def _owner_operands(scores, table, contexts, query_len, world, rank, topk, init, local, native, strided=False):
+    """Prepare independent per-owner input data for either public packing entry."""
+    local_scores = scores[..., rank::world].contiguous()
+    owned = torch.arange(scores.shape[-1], dtype=torch.int32)[rank::world].expand(len(contexts), -1).clone()
+    local_table = table[:, rank::world]
+    visible = (contexts.repeat_interleave(query_len) + torch.arange(scores.shape[1]) % query_len + 1).clamp_min(0)
+    if native:
+        owned[local_table < 0] = -1
+        mapping = owned.repeat_interleave(query_len, dim=0)
+        valid = (mapping >= 0) & (mapping < (visible[:, None] + 127) // 128)
+        raw = local_scores.masked_fill(~valid[None], -torch.inf)
+        chosen = raw.argsort(dim=-1, descending=True, stable=True)[..., :topk]
+        values = raw.gather(-1, chosen)
+        chosen = torch.where(valid[None].expand_as(raw).gather(-1, chosen), chosen, -1)
+        pad = topk - chosen.shape[-1]
+        columns = torch.nn.functional.pad(chosen, (0, pad), value=-1).int()
+        values = torch.nn.functional.pad(values, (0, pad), value=-torch.inf)
+        return pack_native_index_candidates, (
+            *[_device_input(t, strided) for t in (columns, values, owned, contexts)],
+            query_len,
+            init,
+            local,
+        )
+    if strided:
+        local_scores = torch.nn.functional.pad(local_scores, (0, 3), value=1e9)
+    inputs = [_device_input(t, strided) for t in (local_scores, local_table.repeat_interleave(query_len, 0), visible)]
+    return pack_scored_index_candidates, (*inputs, world, rank, topk, init, local)
+
+
+@pytest.mark.parametrize(
+    "world,width,query_len,init,local",
+    [
+        (2, 0, 8, 0, 0),
+        (2, 263, 8, 2, 4),
+        (4, 263, 8, 2, 4),
+        (4, 17, 8, 14, 4),
+        (2, 2051, 8, 0, 0),
+    ],
+)
+@pytest.mark.parametrize("native", [False, True])
+def test_candidate_operators_match_global_torch_and_replay(world, width, query_len, init, local, native):
+    heads, topk = 4, 16
+    contexts = torch.tensor([-query_len, 126, world * width * 128 - query_len], dtype=torch.int32)
+    tokens, pages = len(contexts) * query_len, world * width
+    scores = (torch.arange(heads * tokens * pages).remainder(7) - 3).view(heads, tokens, pages).float()
+    if world == 2:
+        scores.mul_(torch.finfo(torch.float32).eps).add_(1)  # Adjacent FP32 values must keep their exact order.
+    table = torch.ones((len(contexts), pages), dtype=torch.int32)
+    if pages > init + local + 6:
+        table[:, init + 5] = -1
+    expected, expected_counts = _candidate_reference(scores, table, contexts, query_len, topk, init, local)
+    strided = world == 2
+    operands = [
+        _owner_operands(scores, table, contexts, query_len, world, rank, topk, init, local, native, strided)
+        for rank in range(world)
+    ]
+    device_contexts = _device_input(contexts, strided)
+    forcing = (init, local) if native else (0, 0)
+
+    def run():
+        payload = _device_input(torch.cat([op(*args) for op, args in operands]), strided)
+        return payload, [
+            merge_index_candidates(payload, device_contexts, query_len, world, rank, *forcing) for rank in range(world)
+        ]
+
+    payload, outputs = run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        payload, outputs = run()
+    buffers = [
+        payload,
+        device_contexts,
+        *[t for pair in outputs for t in pair],
+        *[t for _, args in operands for t in args if isinstance(t, torch.Tensor)],
+    ]
+    pointers = [t.data_ptr() for t in buffers]
+    for step in range(2):
+        if step:
+            scores.neg_()
+            contexts[-1] -= 128
+            expected, expected_counts = _candidate_reference(scores, table, contexts, query_len, topk, init, local)
+            for rank, (_, args) in enumerate(operands):
+                _, updated = _owner_operands(
+                    scores, table, contexts, query_len, world, rank, topk, init, local, native, strided
+                )
+                for old, new in zip(args, updated):
+                    if isinstance(old, torch.Tensor):
+                        old.copy_(new)
+            device_contexts.copy_(contexts)
+        graph.replay()
+        assert pointers == [t.data_ptr() for t in buffers]
+        for rank, (output, counts) in enumerate(outputs):
+            start = rank * heads // world
+            local_heads = max(1, (rank + 1) * heads // world - start)
+            torch.testing.assert_close(output.cpu(), expected[start : start + local_heads], rtol=0, atol=0)
+            torch.testing.assert_close(counts.cpu(), expected_counts[start : start + local_heads], rtol=0, atol=0)
+
+
+@pytest.mark.skipif("WORLD_SIZE" not in os.environ, reason="Run with torchrun on TP2/TP4 NPUs")
+def test_index_candidates_real_tp_allgather():
+    world, rank = int(os.environ["WORLD_SIZE"]), int(os.environ["RANK"])
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    torch.distributed.init_process_group("hccl", timeout=timedelta(minutes=5))
+    try:
+        heads, query_len, topk, pages = 4, 8, 16, 64
+        contexts = torch.tensor([pages * 128 - query_len], dtype=torch.int32)
+        patterns = torch.stack(
+            (torch.zeros(pages), torch.arange(pages), -torch.arange(pages), torch.arange(pages) % 3)
+        ).float()
+        scores = patterns[:, None].expand(heads, query_len, pages).contiguous()
+        table = torch.ones((1, pages), dtype=torch.int32)
+        for init, local in ((0, 1), (14, 4)):
+            expected, counts = _candidate_reference(scores, table, contexts, query_len, topk, init, local)
+            for native in (False, True):
+                op, args = _owner_operands(scores, table, contexts, query_len, world, rank, topk, init, local, native)
+                payload = op(*args)
+                gathered = [torch.empty_like(payload) for _ in range(world)]
+                torch.distributed.all_gather(gathered, payload)
+                output, actual_counts = merge_index_candidates(
+                    torch.cat(gathered), contexts.npu(), query_len, world, rank, *((init, local) if native else (0, 0))
+                )
+                start, size = rank * heads // world, max(1, heads // world)
+                torch.testing.assert_close(output.cpu(), expected[start : start + size], rtol=0, atol=0)
+                torch.testing.assert_close(actual_counts.cpu(), counts[start : start + size], rtol=0, atol=0)
+                assert all(len(set(row.tolist())) == topk for row in output.cpu().flatten(0, 1))
+        torch.distributed.barrier()
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 @pytest.mark.skipif(

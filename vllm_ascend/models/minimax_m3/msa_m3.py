@@ -69,10 +69,8 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
-from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
-    build_index_decode_metadata,
-    remap_index_slots,
-)
+from vllm_ascend.ops.triton.msa.build_index_decode_metadata import build_index_decode_metadata
+from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -588,7 +586,6 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 if not fused_decode:
                     decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
             if fused_decode:
-                assert local_pages is not None and decode_context_lens is not None
                 build_index_decode_metadata(
                     decode_table,
                     decode_seq_lens,

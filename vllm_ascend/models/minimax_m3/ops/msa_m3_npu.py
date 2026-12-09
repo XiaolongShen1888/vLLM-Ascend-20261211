@@ -13,12 +13,10 @@ import torch_npu
 from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
-    index_decode_topk_fused,
-    merge_index_candidates,
-    pack_native_index_candidates,
-    pack_scored_index_candidates,
-)
+from vllm_ascend.ops.triton.msa.merge_index_candidates import merge_index_candidates
+from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.pack_native_index_candidates import pack_native_index_candidates
+from vllm_ascend.ops.triton.msa.pack_scored_index_candidates import pack_scored_index_candidates
 from vllm_ascend.utils import enable_custom_op
 
 # Existing mode for A5 FP8 KV-gather-Q prefill.
@@ -720,7 +718,6 @@ def minimax_m3_index_decode_sharded(
     if (
         _CANN_INDEX_SCORE_AVAILABLE
         and local_blocks >= 1
-        and init_blocks + local_blocks <= topk
         and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
         and _can_use_index_score_topk_fusion(topk)
     ):
