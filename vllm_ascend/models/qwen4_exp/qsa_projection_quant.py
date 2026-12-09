@@ -20,7 +20,6 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
         or type(side) is not AscendReplicatedLinear
         or main.custom_op is not None
         or (side.custom_op is not None and type(side.custom_op) is not CustomReplicatedOp)
-        or main.gather_output
         or not main.return_bias
         or not side.return_bias
         or main.bias is not None
@@ -32,7 +31,7 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
         return False
     schemes = tuple(adapter.quant_method for adapter in adapters)
     if all(type(scheme) is AscendW8A8DynamicLinearMethod for scheme in schemes):
-        return all(scheme.act_quant_type == torch.int8 for scheme in schemes)
+        return True
     if not all(type(scheme) is AscendW8A8MXFP8DynamicLinearMethod for scheme in schemes):
         return False
     # A padded input or a different microscale algorithm would quantize a

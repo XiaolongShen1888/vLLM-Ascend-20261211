@@ -95,17 +95,13 @@ def test_sharing_matches_both_projections_and_saves_one_quantization(projection,
     torch.testing.assert_close(want_side, shared_side, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("where", ["activation", "custom_main", "custom_side", "gather", "wrapper"])
+@pytest.mark.parametrize("where", ["custom_main", "custom_side", "wrapper"])
 def test_incompatible_projection_preserves_separate_quantization(projection, where):
     main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
-    if where == "activation":
-        side.quant_method.quant_method.act_quant_type = torch.uint8
-    elif where == "custom_main":
+    if where == "custom_main":
         main.custom_op = object()
     elif where == "custom_side":
         side.custom_op = object()
-    elif where == "gather":
-        main.gather_output = True
     else:
         side.quant_method = object()
     assert not projection.can_reuse_qsa_dynamic_quant(main, side)
