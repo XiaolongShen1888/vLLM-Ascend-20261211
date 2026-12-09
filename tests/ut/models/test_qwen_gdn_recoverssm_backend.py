@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for A5 RecoverSSM contracts and backend binding."""
 
+import sys
 from functools import partial
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -167,3 +168,36 @@ def test_invalid_a5_contract_is_an_initialization_error(monkeypatch, invalid):
         config.model_config.hf_text_config.linear_num_key_heads = 15
     with pytest.raises(ValueError):
         provider.resolve_recovery_contract(config)
+
+
+def test_a3_ascendc_backend_selection_and_strict_mode(monkeypatch):
+    _patch_env(monkeypatch, AscendDeviceType.A3, torch.bfloat16)
+    monkeypatch.delenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", raising=False)
+    verify_fn, compact_fn, commit_fn = Mock(), Mock(), Mock()
+    prep_exp, prep_meta = Mock(), Mock()
+    fake_mod = NS(
+        has_ascendc_recoverssm_ops=lambda: True,
+        gdn_recoverssm_verify_bf16=verify_fn,
+        gdn_recoverssm_compact=compact_fn,
+        gdn_recoverssm_commit_bf16=commit_fn,
+        prepare_verify_exp_a_log=prep_exp,
+        prepare_verify_step_meta=prep_meta,
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.gdn_recoverssm_ascendc", fake_mod)
+    monkeypatch.setattr("vllm_ascend.attention.gdn._refresh_recurrent_gate_bias", lambda _: None, raising=False)
+
+    cfg = _make_qwen4_exp_config(tp=2, dtype="bfloat16")
+    cfg.model_config.hf_text_config.linear_num_value_heads = 48
+    layers = [NS(use_gdn_recoverssm=True, vllm_config=cfg)]
+    ops = provider.initialize_gdn_recoverssm_layers(layers, cfg)
+    assert ops is not None
+    assert layers[0]._gdn_recoverssm_verify is verify_fn
+    assert layers[0]._gdn_recoverssm_ops.supports_fused_norm is True
+    assert layers[0]._gdn_recoverssm_ops.needs_step_meta is True
+    assert layers[0]._gdn_recoverssm_bind_commit.keywords == {"compact": compact_fn, "commit": commit_fn}
+
+    # Strict ascendc mode fails fast when compiled ops are unavailable.
+    monkeypatch.setattr(fake_mod, "has_ascendc_recoverssm_ops", lambda: False)
+    monkeypatch.setenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", "ascendc")
+    with pytest.raises(RuntimeError, match="not available"):
+        provider.initialize_gdn_recoverssm_layers([NS(use_gdn_recoverssm=True, vllm_config=cfg)], cfg)
