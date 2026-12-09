@@ -39,6 +39,8 @@ Only the first `sparse_count[head, row]` output indices may be consumed. The sor
 
 ## Tiling, specialization, and graph constraints
 
+Cache-store helpers (`qsa_store_cache_rows`, key/position and packed stores, combined K/V stores, and fused K/V packing) require their flattened slot map to have element stride one. A non-unit flat view such as `slots[::2]` raises `ValueError` before any store; it is not silently copied. Negative and out-of-capacity slot values retain their masked, no-write behavior.
+
 - `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, `SORT_COMPLETE_GROUPS`, `REQUEST_LAYOUT`, and QSA packing widths are `tl.constexpr`. Their variant sets depend on model dimensions, layout/mode flags and bounded powers of two. The explicit output width equals `GROUPS`.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.

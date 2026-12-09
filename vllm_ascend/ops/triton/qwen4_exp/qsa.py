@@ -410,6 +410,8 @@ def pack_qsa_group_indices_npu(
         if key.shape[1] != key_cache.shape[3] or key.dtype != key_cache.dtype or value.dtype != value_cache.dtype:
             raise ValueError("QSA fused K/V rows do not match their cache layout")
         slots = slot_mapping.reshape(-1)
+        if slots.stride(0) != 1:
+            raise ValueError("QSA cache stores require contiguous flattened slot mappings")
         source_row_map, num_updates = _prepare_qsa_store_source_row_map(
             source_row_map,
             logical_rows=slots.shape[0],
@@ -528,6 +530,8 @@ def qsa_store_cache_rows(
         raise ValueError("QSA cache rows have an incompatible width")
 
     slot_mapping = slot_mapping.reshape(-1)
+    if slot_mapping.stride(0) != 1:
+        raise ValueError("QSA cache stores require contiguous flattened slot mappings")
     source_row_map, num_updates = _prepare_qsa_store_source_row_map(
         source_row_map,
         logical_rows=slot_mapping.shape[0],
@@ -1296,6 +1300,8 @@ def qsa_store_key_position_rows(
         raise ValueError("QSA position rows must be int32/int64 for the int64 cache")
 
     slot_mapping = slot_mapping.reshape(-1)
+    if slot_mapping.stride(0) != 1:
+        raise ValueError("QSA cache stores require contiguous flattened slot mappings")
     if source_row_map is not None and key_rows.shape[0] != position_rows.shape[0]:
         raise ValueError("Mapped QSA key and position rows must have the same source row count")
     source_rows = min(key_rows.shape[0], position_rows.shape[0])
@@ -1368,6 +1374,8 @@ def qsa_store_packed_key_position_rows(
 
     key_rows = payload.view(torch.bfloat16)
     slots = slot_mapping.reshape(-1)
+    if slots.stride(0) != 1:
+        raise ValueError("QSA cache stores require contiguous flattened slot mappings")
     source_row_map, num_updates = _prepare_qsa_store_source_row_map(
         source_row_map,
         logical_rows=slots.shape[0],
@@ -1429,6 +1437,8 @@ def qsa_store_kv_rows(
     if key_rows.dtype != key_cache.dtype or value_rows.dtype != value_cache.dtype:
         raise ValueError("QSA combined K/V rows must match their cache dtypes")
     slots = slot_mapping.reshape(-1)
+    if slots.stride(0) != 1:
+        raise ValueError("QSA cache stores require contiguous flattened slot mappings")
     num_updates = min(slots.shape[0], key_rows.shape[0], value_rows.shape[0])
     if num_updates == 0:
         return

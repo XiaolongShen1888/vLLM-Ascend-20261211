@@ -7,9 +7,12 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.qwen4_exp import qsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_packed_key_position_rows
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+)
 
 
 def _cache(width, dtype, padded):
@@ -30,6 +33,68 @@ def _expected(backing, cache, values, slots, sources):
             start = page * cache.stride(0) + offset * cache.stride(1)
             result[start : start + cache.shape[-1]] = values[source]
     return result
+
+
+@pytest.mark.parametrize("kind", ["rows", "positions", "packed", "kv", "pack_kv"])
+@pytest.mark.parametrize("strided", [False, True])
+@torch.no_grad()
+def test_store_slot_mapping_layout(kind, strided):
+    slot_backing = torch.tensor([0, 8, 3, 9, 4, 10], dtype=torch.int64, device="npu")
+    slots = slot_backing[::2] if strided else slot_backing[::2].clone()
+    keys = torch.arange(384, device="npu").reshape(3, 128).to(torch.bfloat16)
+    values = keys + 16
+    positions = torch.arange(9, dtype=torch.int64, device="npu").reshape(3, 3)
+    payload = torch.cat((keys.view(torch.int32), positions.int()), dim=1)
+    key_backing, key_cache = _cache(128, torch.bfloat16, padded=True)
+    kv = kind in ("kv", "pack_kv")
+    second_backing, second_cache = _cache(128 if kv else 3, torch.bfloat16 if kv else torch.int64, padded=True)
+    packed_out = torch.full((3, 515), -7, dtype=torch.int32, device="npu")
+    before = [tensor.clone() for tensor in (key_backing, second_backing, packed_out)]
+    inputs = (slot_backing, slots, keys, values, positions, payload)
+    input_before = [tensor.clone() for tensor in inputs]
+    calls = {
+        "rows": lambda: qsa.qsa_store_cache_rows(key_cache, slots, keys),
+        "positions": lambda: qsa.qsa_store_key_position_rows(key_cache, second_cache, slots, keys, positions),
+        "packed": lambda: qsa.qsa_store_packed_key_position_rows(key_cache, second_cache, slots, payload),
+        "kv": lambda: qsa.qsa_store_kv_rows(key_cache, second_cache, slots, keys, values),
+        "pack_kv": lambda: qsa.pack_qsa_group_indices_npu(
+            torch.arange(512, dtype=torch.int32, device="npu").expand(3, -1),
+            torch.arange(2048, 2051, dtype=torch.int64, device="npu"),
+            torch.tensor([4096], dtype=torch.int32, device="npu"),
+            torch.zeros(3, dtype=torch.int32, device="npu"),
+            4,
+            2048,
+            out=packed_out,
+            key=keys,
+            value=values,
+            key_cache=key_cache,
+            value_cache=second_cache,
+            slot_mapping=slots,
+        ),
+    }
+    if strided:
+        with pytest.raises(ValueError, match="contiguous flattened slot"):
+            calls[kind]()
+        for tensor, old in zip((key_backing, second_backing, packed_out), before):
+            torch.testing.assert_close(tensor, old, rtol=0, atol=0)
+    else:
+        key_expected = _expected(key_backing, key_cache, keys, slots, None)
+        second_expected = (
+            before[1].cpu()
+            if kind == "rows"
+            else _expected(second_backing, second_cache, values if kv else positions, slots, None)
+        )
+        calls[kind]()
+        torch.testing.assert_close(key_backing.cpu(), key_expected, rtol=0, atol=0)
+        torch.testing.assert_close(second_backing.cpu(), second_expected, rtol=0, atol=0)
+        if kind == "pack_kv":
+            expected = torch.full((3, 515), -1, dtype=torch.int32)
+            expected[:, :512] = torch.arange(512)
+            for row in range(3):
+                expected[row, 512 : 513 + row] = torch.arange(2048, 2049 + row)
+            torch.testing.assert_close(packed_out.cpu(), expected, rtol=0, atol=0)
+    for tensor, old in zip(inputs, input_before):
+        torch.testing.assert_close(tensor, old, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("position_shape", [(2, 4, 1, 3), (3, 5, 1, 3)])
