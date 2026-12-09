@@ -259,7 +259,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     specs = get_layerwise_kv_cache_specs(worker_config)
     layers = {}
     for name, spec in specs.items():
-        if isinstance(spec, MambaSpec):
+        if isinstance(spec, LegacyMambaSpec):
             backend = AscendPLEBackend if spec.tp_replicated else AscendGDNAttentionBackend
         elif isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
             backend = AscendQSAIndexerBackend

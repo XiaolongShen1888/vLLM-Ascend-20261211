@@ -62,7 +62,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
-    if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
+    if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec) and not isinstance(spec, MLAAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
         if len(spec.shapes) == 2:
@@ -70,6 +70,15 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
         if len(spec.shapes) == 1:
             return PLE
     return None
+
+
+def is_qwen4_exp_kv_cache_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
+    """Return True when the groups belong to a Qwen4 QSA hybrid cache layout."""
+    return any(
+        layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec)
+        for group in kv_cache_groups
+        for layer_name, spec in get_group_layer_layouts(group).items()
+    )
 
 
 def _qsa_source_name(layer_name: str, role: str) -> str:
