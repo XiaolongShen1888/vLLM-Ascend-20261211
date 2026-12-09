@@ -68,7 +68,12 @@ def projection():
     # the projection helpers under test with CPU stand-ins for its wrappers.
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/qsa_projection_quant.py"
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-    tree.body = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)]
+    tree.body = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.FunctionDef)
+        or (isinstance(stmt, ast.ClassDef) and stmt.name == "QsaPreparedLinearInput")
+    ]
     ns = dict(globals())
     exec(compile(tree, str(source), "exec"), ns)
     return SimpleNamespace(**ns)

@@ -12,6 +12,14 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
+class QsaPreparedLinearInput(PreparedLinearInput):
+    """QSA matrix packet compatible with upstream linear input dispatch."""
+
+    @property
+    def ndim(self) -> int:
+        return self.quantized.ndim
+
+
 def can_reuse_qsa_dynamic_quant(main, side) -> bool:
     # These wrappers pass the activation through to the quantization
     # scheme without partitioning, gathering, or changing streams.
@@ -108,13 +116,13 @@ def can_fuse_qsa_separate_projection_prepare(main, side) -> bool:
     )
 
 
-def prepare_qsa_dynamic_quant(main: AscendQKVParallelLinear, hidden_states: torch.Tensor) -> PreparedLinearInput:
+def prepare_qsa_dynamic_quant(main: AscendQKVParallelLinear, hidden_states: torch.Tensor) -> QsaPreparedLinearInput:
     scheme = main.quant_method.quant_method
     prepared = scheme.prepare_input_for_overlap(main, hidden_states)
     assert prepared is not None
-    return prepared
+    return QsaPreparedLinearInput(prepared.quantized, prepared.scale, prepared.output_dtype)
 
 
-def qsa_dynamic_quant_prefix(prepared: PreparedLinearInput, rows: int) -> PreparedLinearInput:
+def qsa_dynamic_quant_prefix(prepared: PreparedLinearInput, rows: int) -> QsaPreparedLinearInput:
     assert prepared.scale is not None
-    return PreparedLinearInput(prepared.quantized[:rows], prepared.scale[:rows], prepared.output_dtype)
+    return QsaPreparedLinearInput(prepared.quantized[:rows], prepared.scale[:rows], prepared.output_dtype)
