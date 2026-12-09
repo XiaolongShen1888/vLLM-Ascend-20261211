@@ -28,3 +28,9 @@ class PreparedLinearInput:
     quantized: torch.Tensor
     scale: torch.Tensor | None
     output_dtype: torch.dtype
+
+    @property
+    def ndim(self) -> int:
+        # Upstream apply_flattened forwards matrix inputs without reshaping.
+        # Expose the payload rank so the prepared matrix reaches its method.
+        return self.quantized.ndim
