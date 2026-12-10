@@ -5,8 +5,10 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+# MSA Index K uses 128-token physical pages, even for larger scheduling spans.
 _PAGE_SIZE = 128
-# Bound each vector program to 256 contiguous slots.
+# A conservative power-of-two tile bounds live slot/page/owner vectors per
+# program; it is independent of the cache page size and is not device-tuned.
 _SLOT_TILE = 256
 
 
@@ -25,9 +27,18 @@ def _remap_index_slots_kernel(
 def remap_index_slots(source: torch.Tensor, output: torch.Tensor, shards: int, rank: int) -> torch.Tensor:
     """Write owner-local slots into ``output``; preserve padding/nonowner ``-1``.
 
-    The caller supplies equal-length, disjoint contiguous int32/int64 vectors
-    on one device. Source is read-only; the caller-owned output is updated
-    in place so its address remains stable through graph replay.
+    Inputs are equal-length, disjoint contiguous 1-D int32/int64 NPU tensors
+    on one device, with positive ``shards`` and ``0 <= rank < shards``.
+    Source contains unsharded token-slot IDs derived from the Index K group's
+    allocated scheduling blocks, or negative padding; all negative slots
+    map to ``-1``.
+
+    AscendMiniMaxM3IndexerMetadataBuilder validates the 128-token page/TP
+    geometry, uses the runner's group slot mapping as source and slices its
+    separate persistent output buffer to the same length. These guarantees
+    avoid repeated validation here. Source is read-only; output is updated
+    in place and returned without allocation, including for empty inputs,
+    so its address remains stable through graph replay.
     """
     if source.numel():
         _remap_index_slots_kernel[(triton.cdiv(source.numel(), _SLOT_TILE),)](

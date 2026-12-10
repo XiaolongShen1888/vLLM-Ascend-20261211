@@ -110,6 +110,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.minimax_m3.msa_m3 import (
+    _MSA_INDEX_BLOCK_SIZE,
     AscendMiniMaxM3Indexer,
     AscendMiniMaxM3IndexerLinear,
     AscendMiniMaxM3IndexerMetadata,
@@ -1570,8 +1571,26 @@ class MiniMaxM3SparseForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
-        get_indexer_cp_size(vllm_config)
         config = _get_text_config(vllm_config)
+        if getattr(vllm_config.attention_config, "indexer_decode_cp", False):
+            sparse = getattr(config, "sparse_attention_config", None) or {}
+            index_heads = sparse.get("sparse_num_index_heads", 1) if sparse else config.index_n_heads
+            if index_heads != 4 or _sparse_attention_layer_ids(config) != set(range(config.num_hidden_layers)):
+                raise ValueError("MiniMax indexer_decode_cp requires an all-MSA model with four index heads.")
+            parallel = vllm_config.parallel_config
+            if (
+                vllm_config.cache_config.block_size != _MSA_INDEX_BLOCK_SIZE
+                or parallel.cp_kv_cache_interleave_size != _MSA_INDEX_BLOCK_SIZE
+            ):
+                raise ValueError(
+                    "MiniMax indexer_decode_cp requires --block-size 128 and --cp-kv-cache-interleave-size 128."
+                )
+            if parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
+                raise ValueError("MiniMax indexer_decode_cp requires ordinary attention DCP=1 and PCP=1.")
+            transfer = vllm_config.kv_transfer_config
+            if transfer and transfer.is_kv_producer and not transfer.is_kv_consumer:
+                raise ValueError("Disable MiniMax indexer_decode_cp on a dedicated prefill producer.")
+        get_indexer_cp_size(vllm_config)
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config

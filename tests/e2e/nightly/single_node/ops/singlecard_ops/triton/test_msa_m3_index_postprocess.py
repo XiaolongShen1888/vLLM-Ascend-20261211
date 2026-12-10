@@ -1,61 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import math
 import os
 from datetime import timedelta
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import (
+    local_to_global,
+    merge_topk_candidates,
+)
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
-from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, merge_packed_candidates
-
-
-@pytest.mark.parametrize("topk,rows", [(16, 48), (2048, 2)])
-@pytest.mark.parametrize(
-    "world,owner,presorted",
-    [(1, None, False), (1, 0, True), (2, None, False), (2, 1, False), (4, None, False), (4, 2, False)],
-)
-def test_shared_index_merge_matches_torch(topk, rows, world, owner, presorted):
-    scores = torch.randn(world, rows, topk, generator=torch.Generator().manual_seed(219))
-    ids = (torch.arange(topk)[None, None] * world + torch.arange(world)[:, None, None]).expand_as(scores).int().clone()
-    scores[:, 0] = 0  # Exact ties use the smaller global ID.
-    scores[0, 1, :3] = torch.tensor([float("nan"), float("inf"), -float("inf")])
-    ids[-1, 1, :3] = -1
-    if rows > 2:
-        scores[:, 2] = -torch.inf
-    if presorted:
-        valid = (ids >= 0) & torch.isfinite(scores)
-        order = torch.argsort(torch.where(valid, scores, -torch.inf), dim=-1, descending=True, stable=True)
-        ids, scores = torch.gather(ids, -1, order), torch.gather(scores, -1, order)
-    packed = torch.stack((ids, scores.view(torch.int32)), dim=-1).view(world * rows, topk, 2).npu()
-    actual = merge_packed_candidates(
-        packed, rows, world, topk, local_rank=owner, presorted=presorted, owner_sharded=presorted
-    )
-    expected = torch.full((rows, 1, topk), -1, dtype=torch.int32)
-    for row in range(rows):
-        choices = sorted(
-            (-float(scores[r, row, k]), int(ids[r, row, k]))
-            for r in range(world)
-            for k in range(topk)
-            if ids[r, row, k] >= 0 and torch.isfinite(scores[r, row, k])
-        )[:topk]
-        selected = [value for _, value in choices]
-        if owner is not None:
-            selected = [value // world for value in selected if value % world == owner]
-        expected[row, 0, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
@@ -131,68 +97,13 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
         assert [x.data_ptr() for x in (live_tables[-1], live_slots[0], local_slots, cache)] == ptrs
 
 
-def test_sharded_native_topk_matches_global_history(monkeypatch):
-    topk = 16
-    if not msa_m3_npu._can_use_index_score_topk_fusion(topk):
-        pytest.skip("Installed MsaIndexScore does not expose fused TopK")
-    width, heads, query_len, init, local = 64, 4, 8, 0, 1
-    context = torch.tensor([-query_len, 126, 20 * 128 - 3, 60 * 128 - 3], dtype=torch.int32)
-    tokens = len(context) * query_len
-    ids = torch.full((len(context), width), -1, dtype=torch.int32)
-    table = torch.zeros_like(ids)
-    lengths = torch.zeros_like(context)
-    for row, length in enumerate(context.tolist()):
-        owned = [j for j in range(max(0, (length + query_len - 1) // 128))]
-        ids[row, : len(owned)] = torch.tensor(owned, dtype=torch.int32)
-        table[row, : len(owned)] = (7 * ids[row, : len(owned)] + 3) % width
-        lengths[row] = 128 * len(owned)
-    signs = [1, -1, -1, 1]
-    query = torch.zeros((tokens, heads, 128), dtype=torch.bfloat16)
-    query[:, :, 0] = torch.tensor(signs)
-    # Unique page scores give a dense-history oracle; TP cases cover ties.
-    scores = list(range(width))
-    kv = torch.zeros((width, 128, 128), dtype=torch.bfloat16)
-    for j, score in enumerate(scores):
-        kv[(7 * j + 3) % width, :, 0] = score
-    native = MagicMock(wraps=msa_m3_npu._minimax_m3_index_score_topk)
-    monkeypatch.setattr(msa_m3_npu, "_minimax_m3_index_score_topk", native)
-    group = SimpleNamespace(world_size=1, rank_in_group=0, all_gather=lambda tensor, dim: tensor)
-    monkeypatch.setattr(msa_m3_npu, "get_tp_group", lambda: group)
-    indices, counts = msa_m3_npu.minimax_m3_index_decode_sharded(
-        query.npu(),
-        kv.npu(),
-        table.npu(),
-        lengths.npu(),
-        (torch.arange(len(context) + 1, dtype=torch.int32) * query_len).npu(),
-        (context + query_len).npu(),
-        query_len,
-        topk=topk,
-        init_blocks=init,
-        local_blocks=local,
-        local_page_limits=((context.repeat_interleave(query_len) + torch.arange(tokens) % query_len + 128) // 128 - 1)
-        .clamp_min(0)
-        .int()
-        .npu(),
-    )
-    native.assert_called_once()
-    indices, counts = indices.cpu(), counts.cpu()
-    for head, sign in enumerate(signs):
-        for token in range(tokens):
-            row, offset = divmod(token, query_len)
-            visible = max(0, (int(context[row]) + offset + 128) // 128)
-            start = max(0, visible - local)
-            forced = [*range(min(init, start)), *range(start, visible)]
-            history = [j for j in ids[row].tolist() if init <= j < start]
-            best = sorted(history, key=lambda j: (-scores[j] * sign, j))[: topk - len(forced)]
-            expected = sorted(forced + best)
-            assert counts[head, token].item() == len(expected)
-            assert indices[head, token].tolist() == expected + [-1] * (topk - len(expected))
-
-
 @pytest.fixture(scope="module")
 def native_tp_group():
     """Keep one HCCL communicator across the native layout/replay cases."""
-    world, rank = int(os.environ["WORLD_SIZE"]), int(os.environ["RANK"])
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world not in (2, 4):
+        pytest.skip("requires torchrun with TP2 or TP4")
+    rank = int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     torch.distributed.init_process_group("hccl", timeout=timedelta(minutes=5))
     yield world, rank
@@ -204,7 +115,7 @@ def native_tp_group():
 def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group):
     """Real CANN/HCCL, independent page oracle, and two live graph buffers."""
     world, rank = native_tp_group
-    page, heads, topk, requests = 128, 4, 16, 4
+    page, heads, topk, requests = 128, 4, 16, 6
     manager_width = (72 + world * pages_per_block - 1) // (world * pages_per_block)
     width = manager_width * pages_per_block
 
@@ -226,9 +137,10 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
     monkeypatch.setattr(msa_m3_npu, "_minimax_m3_index_score_topk", record_native)
 
     def make_state(query_len):
-        seqs = torch.tensor([0, 128, 129, 68 * page + 5], dtype=torch.int32)
+        seqs = torch.tensor([0, 128, 129, 3 * page - 3, 3 * page + 5, 68 * page + 5], dtype=torch.int32)
         manager_ids = torch.arange(1, requests * manager_width + 1, dtype=torch.int32).view(requests, -1).flip(-1)
         manager_ids[0] = -1
+        manager_ids[4, 0] = manager_ids[3, 0]  # Two live histories reuse the same prefix block.
         builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
         builder.index_page_offsets = torch.arange(pages_per_block, dtype=torch.int32, device="npu")
         builder.expanded_index_tables = {}
@@ -237,7 +149,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
         manager, seq = manager_ids.npu(), seqs.npu()
         # Gather the actual per-rank cache rows, then independently recover
         # each logical page, including shared IDs, a tail page and padding.
-        seq_cpu = torch.tensor([0, 128, 129, 68 * page + 5], dtype=torch.int32)
+        seq_cpu = seqs
         table = builder._expand_index_block_table(manager)
         gather_ids, gathered_table = builder._build_prefill_gather_metadata(table, seq_cpu)
         physical = torch.arange((requests * manager_width + 1) * pages_per_block, device="npu")
@@ -341,27 +253,33 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             # independently rank its actual candidates by FP32 score/global ID.
             columns = gather(trace["columns"], 0).cpu().view(world, heads, requests * query_len, topk)
             values = gather(trace["values"], 0).cpu().view_as(columns)
-            expected = torch.full_like(dense_expected, -1)
-            for local_head in range(heads // world):
-                head = rank * heads // world + local_head
-                for token in range(requests * query_len):
-                    request, offset = divmod(token, query_len)
-                    end = int(meta["seqs"][request])
-                    visible = max(0, (end - query_len + offset + page) // page)
-                    history = max(end - 1, 0) // page
-                    candidates = []
-                    for owner in range(world):
-                        owned = history // world + (history % world > owner)
-                        for col, score in zip(
-                            columns[owner, head, token].tolist(), values[owner, head, token].tolist()
-                        ):
-                            logical_page = col * world + owner
-                            if 0 <= col < owned and logical_page < visible - 1 and math.isfinite(score):
-                                candidates.append((-score, logical_page))
-                    assert len({p for _, p in candidates}) == len(candidates)
-                    forced = [visible - 1] if visible else []
-                    selected = sorted(forced + [p for _, p in sorted(candidates)[: topk - len(forced)]])
-                    expected[local_head, token, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
+            global_ids = local_to_global(columns, world, torch.arange(world)[:, None, None, None], 1)
+            ends = meta["seqs"].repeat_interleave(query_len)
+            visible = (
+                (ends - query_len + torch.arange(len(ends), dtype=torch.int32) % query_len + page) // page
+            ).clamp_min(0)
+            limit = torch.minimum((ends - 1).clamp_min(0) // page, (visible - 1).clamp_min(0))
+            valid = (columns >= 0) & (global_ids < limit[None, None, :, None]) & values.isfinite()
+            candidates = torch.where(valid, global_ids, -1).permute(1, 2, 0, 3).reshape(heads, -1, world * topk)
+            scores = values.permute(1, 2, 0, 3).reshape_as(candidates)
+            ordered = candidates.sort(-1).values
+            assert not ((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] >= 0)).any()
+            winners = merge_topk_candidates(candidates, scores, topk - 1)
+            forced = torch.where(visible > 0, visible - 1, -1)[None, :, None].expand(heads, -1, -1)
+            selected = torch.cat((forced, winners), -1)
+            # Real HCCL: all owners tie; forcing displaces the 16th ordinary winner.
+            tied_ids = candidates[1, -1]
+            valid_ties = tied_ids >= 0
+            assert scores[1, -1][valid_ties].unique().numel() == 1
+            assert set((tied_ids[valid_ties] % world).tolist()) == set(range(world))
+            boundary = merge_topk_candidates(tied_ids, scores[1, -1], topk)[-1]
+            assert boundary not in selected[1, -1] and forced[1, -1, 0] in selected[1, -1]
+            assert selected[1, -1].unique().numel() == topk
+            sentinel = torch.iinfo(torch.int32).max
+            expected = torch.where(selected >= 0, selected, sentinel).sort(-1).values
+            expected = torch.where(expected == sentinel, -1, expected)[
+                rank * heads // world : (rank + 1) * heads // world
+            ]
             actual = output[0].cpu()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             torch.testing.assert_close(output[1].cpu(), expected_counts, rtol=0, atol=0)

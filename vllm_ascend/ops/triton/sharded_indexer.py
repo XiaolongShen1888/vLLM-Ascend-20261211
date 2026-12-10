@@ -12,7 +12,6 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 MAX_FUSED_TOPK = 2048
 # The native M3 local TopK has 16 entries. Other small shapes keep their route.
 SMALL_FUSED_TOPK = 16
-# Pad small sorts to 32 lanes; the output still contains exactly topk entries.
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
@@ -335,11 +334,11 @@ def _merge_owner_prefix(
         tl.store(output + row * K + col, result)
 
 
-@triton.jit(do_not_specialize=["ROWS"])
+@triton.jit(do_not_specialize=["num_rows"])
 def _merge_candidates(
-    packed,
-    output,
-    ROWS,
+    packed_ptr,
+    output_ptr,
+    num_rows,
     LOCAL_K: tl.constexpr,
     K: tl.constexpr,
     WORLD: tl.constexpr,
@@ -356,10 +355,10 @@ def _merge_candidates(
     BLOCK: tl.constexpr = 1 << LOG_BLOCK
     col = tl.arange(0, BLOCK)
     GROUPS: tl.constexpr = tl.cdiv(WORLD, GROUP_SIZE) if GROUP_SIZE else 1
-    for work in range(tl.program_id(0), ROWS * GROUPS, tl.num_programs(0)):
+    for work in range(tl.program_id(0), num_rows * GROUPS, tl.num_programs(0)):
         if GROUP_SIZE:
-            group = work // ROWS
-            row = work - group * ROWS
+            group = work // num_rows
+            row = work - group * num_rows
             first_rank = group * GROUP_SIZE
             end_rank = tl.minimum(first_rank + GROUP_SIZE, WORLD)
         else:
@@ -372,10 +371,10 @@ def _merge_candidates(
             # Small candidate sets fit in one row: sort all ranks together.
             # Clamp masked peer addresses as well as their load masks.
             owner = tl.minimum(first_rank + col // LOCAL_K, end_rank - 1)
-            source = (owner * ROWS + row) * (2 * LOCAL_K) + col % LOCAL_K * 2
+            source = (owner * num_rows + row) * (2 * LOCAL_K) + col % LOCAL_K * 2
             active = col < (end_rank - first_rank) * LOCAL_K
-            ids = tl.load(packed + source, active, -1).to(tl.float32)
-            bits = tl.load(packed + source + 1, active, 0)
+            ids = tl.load(packed_ptr + source, active, -1).to(tl.float32)
+            bits = tl.load(packed_ptr + source + 1, active, 0)
             scores = bits.to(tl.float32, bitcast=True)
             valid = active & (ids >= 0) & (tl.abs(scores) < float("inf"))
             ids = tl.where(valid, ids, float("inf"))
@@ -386,7 +385,7 @@ def _merge_candidates(
                 for start in range(0, LOCAL_K, BLOCK):
                     lanes = tl.arange(0, 2 * BLOCK)
                     pair = tl.load(
-                        packed + (rank * ROWS + row) * (2 * LOCAL_K) + start * 2 + lanes,
+                        packed_ptr + (rank * num_rows + row) * (2 * LOCAL_K) + start * 2 + lanes,
                         lanes < (LOCAL_K - start) * 2,
                         0,
                     )
@@ -419,11 +418,11 @@ def _merge_candidates(
             ids = tl.where(tl.abs(best_scores) < float("inf"), best_ids, -1).to(tl.int32)
             pair = tl.reshape(tl.join(ids, best_scores.to(tl.int32, bitcast=True)), (2 * BLOCK,))
             lanes = tl.arange(0, 2 * BLOCK)
-            tl.store(output + work * K * 2 + lanes, pair, lanes < 2 * K)
+            tl.store(output_ptr + work * K * 2 + lanes, pair, lanes < 2 * K)
         else:
             owners: tl.constexpr = OWNER_WORLD if OWNER_WORLD else WORLD
             result = _finalize_candidates(best_ids, best_scores, col, K, BLOCK, owners, RANK, INTERLEAVE)
-            tl.store(output + row * K + col, result, col < K)
+            tl.store(output_ptr + row * K + col, result, col < K)
 
 
 def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, out=None):
@@ -613,7 +612,9 @@ def merge_packed_candidates(
     presorted=False,
     owner_sharded=False,
 ):
-    """Fuse exact Top-K and owner compaction.
+    """Merge read-only INT32 [world_size * rows, local_k, 2] candidate pairs.
+
+    Write [rows, 1, topk] INT32 IDs, allocating only when ``out`` is absent.
 
     ``owner_sharded`` additionally promises that rank r contains only owner r
     IDs, as guaranteed by pack_local_candidates. Presorted alone is weaker.

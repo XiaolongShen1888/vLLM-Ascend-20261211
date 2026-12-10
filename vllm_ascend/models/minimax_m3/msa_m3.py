@@ -81,41 +81,13 @@ _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 
 
 def get_indexer_cp_size(vllm_config: VllmConfig) -> int:
-    """Validate MiniMax Indexer CP before returning its TP shard count."""
-    attention = getattr(vllm_config, "attention_config", None)
-    if not getattr(attention, "indexer_decode_cp", False):
+    """Return the Indexer CP width; model initialization validates its layout."""
+    if not getattr(vllm_config.attention_config, "indexer_decode_cp", False):
         return 1
-
-    # Import at use time to reuse model construction without a module import cycle.
-    from vllm_ascend.models.minimax_m3.minimax_m3 import _sparse_attention_layer_ids
-
-    model = vllm_config.model_config
-    text = model.hf_text_config
-    sparse = getattr(text, "sparse_attention_config", None) or {}
-    index_heads = sparse.get("sparse_num_index_heads") if sparse else getattr(text, "index_n_heads", None)
-    if (
-        index_heads != 4
-        or text.num_hidden_layers <= 0
-        or _sparse_attention_layer_ids(text) != set(range(text.num_hidden_layers))
-    ):
-        raise ValueError("MiniMax indexer_decode_cp requires an all-MSA model with four index heads.")
-    parallel = vllm_config.parallel_config
-    if parallel.tensor_parallel_size not in (2, 4):
-        raise ValueError(f"MiniMax indexer_decode_cp requires TP2 or TP4; got TP{parallel.tensor_parallel_size}.")
-    if (
-        vllm_config.cache_config.block_size != _MSA_INDEX_BLOCK_SIZE
-        or parallel.cp_kv_cache_interleave_size != _MSA_INDEX_BLOCK_SIZE
-    ):
-        raise ValueError(
-            f"MiniMax indexer_decode_cp requires --block-size {_MSA_INDEX_BLOCK_SIZE} "
-            f"and --cp-kv-cache-interleave-size {_MSA_INDEX_BLOCK_SIZE}; set these explicitly."
-        )
-    if parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
-        raise ValueError("MiniMax indexer_decode_cp requires ordinary attention DCP=1 and PCP=1.")
-    transfer = vllm_config.kv_transfer_config
-    if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer:
-        raise ValueError("Disable MiniMax indexer_decode_cp on a dedicated prefill producer.")
-    return parallel.tensor_parallel_size
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    if tp_size not in (2, 4):
+        raise ValueError(f"MiniMax indexer_decode_cp requires TP2 or TP4; got TP{tp_size}.")
+    return tp_size
 
 
 @lru_cache

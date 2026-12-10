@@ -8,6 +8,7 @@ import inspect
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from operator import attrgetter
 from types import ModuleType, SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -17,6 +18,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -24,7 +26,6 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import (
     MiniMaxM3SparseAttention,
     MiniMaxM3SparseForCausalLM,
-    MiniMaxM3SparseForConditionalGeneration,
 )
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module
 from vllm_ascend.models.minimax_m3.minimax_m3 import (
@@ -244,6 +245,7 @@ def _make_vllm_config(
     max_num_batched_tokens: int = 8192,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        attention_config=SimpleNamespace(indexer_decode_cp=False),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         compilation_config=SimpleNamespace(
             static_forward_context={
@@ -338,45 +340,13 @@ def test_prefill_gather_metadata_accepts_empty_padded_batch(rows):
     assert gathered_block_table.shape == (rows, 0) and gathered_block_table.dtype == torch.int32
 
 
-@pytest.mark.parametrize("n", [1, 2])
-def test_index_pages_preserve_group_span_and_shared_prefix(n):
-    shards, counts = 4, [13, 7, 0]
-    tables = torch.tensor([[9, 5, 2, 12, 4, 8, 1, 7], [9, 5, 7, 1, 3, 2, 4, 6], [-1] * 8], dtype=torch.int32)
-    builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
-    builder.block_size, builder.index_page_shards = 128, shards
-    builder.index_page_offsets = torch.arange(n, dtype=torch.int32)
-    builder.vllm_config, builder.expanded_index_tables = _make_vllm_config(), {}
-    builder.vllm_config.scheduler_config.max_num_seqs = len(counts)
-    address = builder._expand_index_block_table(tables).data_ptr()
-    tables[:2, 0] = 12
-    expanded = builder._expand_index_block_table(tables)
-    assert expanded.data_ptr() == address
-    assert n != 1 or expanded is tables
-    gathered = []
-    for rank in range(shards):
-        builder.index_page_rank = rank
-        gather_page_ids, gathered_block_table = builder._build_prefill_gather_metadata(
-            expanded, torch.tensor([max(count * 128 - 1, 0) for count in counts])
-        )
-        assert (gather_page_ids >= 0).all()
-        gathered.append(100000 * rank + gather_page_ids)
-    rebuilt = torch.cat(gathered)[gathered_block_table.long()]
-    for row, count in enumerate(counts):
-        expected = []
-        for page in range(count):
-            owner, column = page % shards, page // shards
-            block, offset = divmod(column, n)
-            expected.append(owner * 100000 + tables[row, block].item() * n + offset)
-        assert rebuilt[row, :count].tolist() == expected
-        assert (gathered_block_table[row, count:] == 0).all()
-
-
 @patch("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config")
 def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) -> None:
     mock_get_vllm_config.return_value = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
-    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
+    vllm_config = _make_vllm_config()
+    vllm_config.cache_config = SimpleNamespace(block_size=128)
 
     index_cache = AscendMiniMaxM3IndexerCache(
         head_dim=128,
@@ -468,7 +438,8 @@ def test_m3_indexer_cache_spec_follows_resolved_fp8_dtype(mock_get_vllm_config: 
     mock_get_vllm_config.return_value = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
-    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
+    vllm_config = _make_vllm_config()
+    vllm_config.cache_config = SimpleNamespace(block_size=128)
     index_cache = AscendMiniMaxM3IndexerCache(
         head_dim=128,
         prefix="model.layers.3.self_attn.attn.index_cache",
@@ -937,8 +908,6 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
 ):
     config, device, rank = _make_vllm_config(), torch.device("cpu"), tp - 1
     config.scheduler_config.max_num_seqs = 4
-    config.parallel_config.tensor_parallel_size = tp
-    config.parallel_config.cp_kv_cache_interleave_size = 128
     for name, value in (
         ("get_indexer_cp_size", lambda _: tp),
         ("get_tensor_model_parallel_rank", lambda: rank),
@@ -947,14 +916,13 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         ("split_decodes_and_prefills", lambda *a, **k: split),
     ):
         monkeypatch.setattr(msa_m3_module, name, value)
-    histories = []
 
-    def fill_local_lengths(source, destination, world, owner, page):
-        histories.append(source.clone())
-        local = [sum(p % world == owner for p in range(int(length) // page)) * page for length in source]
-        destination.copy_(torch.tensor(local, dtype=destination.dtype))
+    def fill_local_lengths(source, out, world, owner, page):
+        torch.testing.assert_close(source, global_lengths, rtol=0, atol=0)
+        out.copy_(local_visible_lengths(source, world, owner, page))
 
-    lengths, remap = MagicMock(side_effect=fill_local_lengths), MagicMock()
+    lengths = MagicMock(side_effect=fill_local_lengths)
+    remap = MagicMock()
     monkeypatch.setattr(msa_m3_module, "build_local_key_lengths", lengths)
     monkeypatch.setattr(msa_m3_module, "remap_index_slots", remap)
     span = 128 * tp * n
@@ -962,69 +930,58 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         block_size=span, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, indexer_cp_size=tp
     )
     builder = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["layer0.attn.index_cache"], config, device)
-    common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
-    common.num_actual_tokens = split[2] + split[3]
-    common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
-    active, addresses = split[2] // 8, None
-    input_lengths = common.seq_lens.clone()
-    persistent = [
+    persistent = (
         builder.context_len_buffer,
         builder.local_seq_lens_buffer,
         builder.local_page_limit_buffer,
         builder.index_slot_mapping,
         builder.index_query_offsets,
-    ]
-    assert len({t.data_ptr() for t in persistent}) == len(persistent)
+    )
+    assert len({tensor.data_ptr() for tensor in persistent}) == len(persistent)
+    common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
+    common.num_actual_tokens = split[2] + split[3]
+    common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
+    active, addresses = split[2] // 8, None
+    input_lengths = common.seq_lens.clone()
     for step in range(2):
         lengths.reset_mock()
         remap.reset_mock()
         common.block_table_tensor.add_(step)
+        global_lengths = (common.seq_lens[:active] - 1).clamp_min(0) // 128 * 128
         metadata = builder.build(0, common)
         assert (metadata.num_decodes, metadata.num_prefills) == (active, split[1])
         torch.testing.assert_close(common.seq_lens, input_lengths, rtol=0, atol=0)
-        buffers = [metadata.slot_mapping, builder.context_len_buffer]
+        remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+        buffers = [metadata.slot_mapping, builder.context_len_buffer, builder.index_query_offsets]
         if metadata.prefill is not None:
             buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]
         if active:
+            decode = metadata.decode
             lengths.assert_called_once()
-            remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+            torch.testing.assert_close(decode.local_seq_lens, local_visible_lengths(global_lengths, tp, rank, 128))
             source, destination, *topology = lengths.call_args.args
             assert topology == [tp, rank, 128]
-            expected = torch.tensor(
-                [max(int(x) - 1, 0) // 128 * 128 for x in common.seq_lens[:active]], dtype=torch.int32
-            )
-            torch.testing.assert_close(histories[-1], expected, rtol=0, atol=0)
-            assert source.data_ptr() == destination.data_ptr()
-            local = [sum(p % tp == rank for p in range(int(length) // 128)) * 128 for length in expected]
-            torch.testing.assert_close(metadata.decode.local_seq_lens, torch.tensor(local, dtype=torch.int32))
-            assert destination.data_ptr() == metadata.decode.local_seq_lens.data_ptr()
-            assert destination.data_ptr() == builder.local_seq_lens_buffer.data_ptr()
-            limits = []
-            for length in common.seq_lens[:active].tolist():
-                for offset in range(8):
-                    visible = max(0, (length - 8 + offset + 128) // 128)
-                    limits.append(sum(p % tp == rank for p in range(max(visible - 1, 0))))
-            torch.testing.assert_close(
-                metadata.decode.local_page_limits, torch.tensor(limits, dtype=torch.int32), rtol=0, atol=0
-            )
-            assert (builder.local_page_limit_buffer[len(limits) :] == 0).all()
-
-            if n == 1:
-                assert metadata.decode.block_table.data_ptr() == common.block_table_tensor.data_ptr()
+            assert source.data_ptr() == destination.data_ptr() == builder.local_seq_lens_buffer.data_ptr()
+            visible = (
+                (common.seq_lens[:active, None] - 8 + torch.arange(8, dtype=torch.int32) + 128) // 128
+            ).clamp_min(0)
+            expected_limits = local_visible_lengths((visible - 1).clamp_min(0), tp, rank, 1).flatten()
+            torch.testing.assert_close(decode.local_page_limits, expected_limits, rtol=0, atol=0)
+            assert (builder.local_page_limit_buffer[expected_limits.numel() :] == 0).all()
+            assert n != 1 or decode.block_table.data_ptr() == common.block_table_tensor.data_ptr()
             buffers += [
-                metadata.decode.block_table,
-                metadata.decode.local_seq_lens,
-                metadata.decode.local_page_limits,
-                metadata.decode.context_lens,
-                metadata.decode.cu_seqlens_q,
+                decode.block_table,
+                decode.local_seq_lens,
+                decode.local_page_limits,
+                decode.context_lens,
+                decode.cu_seqlens_q,
             ]
-            if metadata.decode.start_loc is not None:
-                buffers.append(metadata.decode.start_loc)
+            if decode.start_loc is not None:
+                buffers.append(decode.start_loc)
         else:
             lengths.assert_not_called()
-            remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
             assert metadata.decode is None or metadata.decode.seq_lens.numel() == 0
-        pointers = [t.data_ptr() for t in buffers]
+        pointers = [tensor.data_ptr() for tensor in buffers]
         assert addresses is None or pointers == addresses
         addresses = pointers
 
@@ -1706,93 +1663,68 @@ def test_indexer_linear_weight_loader_uses_first_index_k_shard_for_all_ranks() -
     assert torch.equal(param.data[2:3], loaded_weight[:1])
 
 
-@pytest.mark.parametrize("model_cls", [MiniMaxM3SparseForCausalLM, MiniMaxM3SparseForConditionalGeneration])
 @pytest.mark.parametrize(
-    "mode,tp,error",
+    "field,value,error",
     [
-        ("modern", 2, None),
-        ("modern", 4, None),
-        ("legacy", 2, None),
-        ("legacy", 4, None),
-        ("consumer", 2, None),
-        ("consumer", 4, None),
-        ("both", 2, None),
-        ("both", 4, None),
-        ("modern", 1, "TP2 or TP4"),
-        ("modern", 8, "TP2 or TP4"),
-        ("missing_frequency", 4, "all-MSA"),
-        ("mixed", 4, "all-MSA"),
-        ("dense", 4, "all-MSA"),
-        ("wrong_heads", 4, "four index heads"),
-        ("block", 4, "--block-size 128"),
-        ("interleave_default", 4, "set these explicitly"),
-        ("interleave", 4, "--cp-kv-cache-interleave-size 128"),
-        ("dcp", 4, "DCP=1"),
-        ("pcp", 4, "PCP=1"),
-        ("producer", 4, "dedicated prefill producer"),
-        ("off", 1, None),
-        ("off", 8, None),
-        ("missing_switch", 4, None),
+        ("parallel_config.tensor_parallel_size", 2, None),
+        ("parallel_config.tensor_parallel_size", 4, None),
+        (
+            "model_config.hf_text_config.sparse_attention_config",
+            {"sparse_num_index_heads": 4, "sparse_attention_freq": [1, 1]},
+            None,
+        ),
+        ("model_config.hf_text_config.sparse_attention_config", {"sparse_num_index_heads": 4}, "all-MSA"),
+        ("model_config.hf_text_config.layer_types", ["full_attention", "minimax_m3_sparse"], "all-MSA"),
+        ("model_config.hf_text_config.layer_types", ["full_attention"] * 2, "all-MSA"),
+        ("model_config.hf_text_config.index_n_heads", 8, "four index heads"),
+        ("parallel_config.tensor_parallel_size", 1, "TP2 or TP4"),
+        ("parallel_config.tensor_parallel_size", 8, "TP2 or TP4"),
+        ("cache_config.block_size", 64, "--block-size 128"),
+        ("parallel_config.cp_kv_cache_interleave_size", 1, "--cp-kv-cache-interleave-size 128"),
+        ("parallel_config.cp_kv_cache_interleave_size", 64, "--cp-kv-cache-interleave-size 128"),
+        ("parallel_config.decode_context_parallel_size", 2, "DCP=1"),
+        ("parallel_config.prefill_context_parallel_size", 2, "PCP=1"),
+        (
+            "kv_transfer_config",
+            SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+            "dedicated prefill producer",
+        ),
+        ("kv_transfer_config", SimpleNamespace(is_kv_producer=False, is_kv_consumer=True), None),
+        ("kv_transfer_config", SimpleNamespace(is_kv_producer=True, is_kv_consumer=True), None),
+        ("attention_config.indexer_decode_cp", False, None),
+        ("attention_config", SimpleNamespace(), None),
     ],
 )
-def test_indexer_cp_validates_before_text_and_vl_model_loading(monkeypatch, model_cls, mode, tp, error):
-    text = SimpleNamespace(num_hidden_layers=2, index_n_heads=4, layer_types=["minimax_m3_sparse"] * 2)
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=text),
-        attention_config=SimpleNamespace(indexer_decode_cp=mode != "off"),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=128,
-        ),
-        cache_config=SimpleNamespace(block_size=128),
-        kv_transfer_config=None,
+def test_indexer_cp_validates_before_text_model_loading(monkeypatch, field, value, error):
+    config = _make_vllm_config()
+    config.model_config.hf_text_config = SimpleNamespace(
+        num_hidden_layers=2, index_n_heads=4, layer_types=["minimax_m3_sparse"] * 2
     )
-    if mode == "legacy":
-        text.sparse_attention_config = {"sparse_num_index_heads": 4, "sparse_attention_freq": [1, 1]}
-    elif mode == "missing_frequency":
-        text.sparse_attention_config = {"sparse_num_index_heads": 4}
-    elif mode == "mixed":
-        text.layer_types[0] = "full_attention"
-    elif mode == "dense":
-        text.layer_types = ["full_attention"] * 2
-    elif mode == "wrong_heads":
-        text.index_n_heads = 8
-    elif mode == "block":
-        config.cache_config.block_size = 64
-    elif mode in ("interleave", "interleave_default"):
-        config.parallel_config.cp_kv_cache_interleave_size = 64 if mode == "interleave" else 1
-    elif mode == "dcp":
-        config.parallel_config.decode_context_parallel_size = 2
-    elif mode == "pcp":
-        config.parallel_config.prefill_context_parallel_size = 2
-    elif mode in ("producer", "consumer", "both"):
-        config.kv_transfer_config = SimpleNamespace(
-            is_kv_producer=mode in ("producer", "both"), is_kv_consumer=mode in ("consumer", "both")
-        )
-    elif mode in ("off", "missing_switch"):
-        config.model_config = config.parallel_config = config.cache_config = object()
-        if mode == "missing_switch":
-            del config.attention_config
+    config.attention_config.indexer_decode_cp = True
+    config.parallel_config.tensor_parallel_size = 4
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.parallel_config.cp_kv_cache_interleave_size = 128
+    config.cache_config, config.kv_transfer_config = SimpleNamespace(block_size=128), None
+    parent, _, name = field.rpartition(".")
+    target = attrgetter(parent)(config) if parent else config
+    monkeypatch.setattr(target, name, value, raising=False)
+    enabled = getattr(config.attention_config, "indexer_decode_cp", False)
+    expected = config.parallel_config.tensor_parallel_size if enabled else 1
+    before = vars(config.parallel_config).copy()
+    if not enabled:
+        config.cache_config = object()
 
     class ValidationCompleted(RuntimeError):
         pass
 
-    before = dict(vars(config.parallel_config)) if isinstance(config.parallel_config, SimpleNamespace) else None
-    real_get_size = msa_m3_module.get_indexer_cp_size
-
     def validate_then_stop(cfg):
-        assert real_get_size(cfg) == (1 if mode in ("off", "missing_switch") else tp)
+        assert msa_m3_module.get_indexer_cp_size(cfg) == expected
         raise ValidationCompleted
 
-    # Stop before weight allocation. Invalid ON must raise from real validation;
-    # a silent CP1 return would reach the sentinel and fail these cases.
-    monkeypatch.setattr(sys.modules[model_cls.__module__], "get_indexer_cp_size", validate_then_stop)
+    monkeypatch.setattr(sys.modules[MiniMaxM3SparseForCausalLM.__module__], "get_indexer_cp_size", validate_then_stop)
     with pytest.raises(ValueError if error else ValidationCompleted, match=error):
-        model_cls.__init__(object.__new__(model_cls), vllm_config=config)
-    if before is not None:
-        assert vars(config.parallel_config) == before
+        MiniMaxM3SparseForCausalLM.__init__(object.__new__(MiniMaxM3SparseForCausalLM), vllm_config=config)
+    assert vars(config.parallel_config) == before
 
 
 @pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])

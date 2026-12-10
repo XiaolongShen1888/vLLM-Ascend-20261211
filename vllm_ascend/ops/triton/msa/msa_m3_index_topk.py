@@ -425,7 +425,7 @@ def _index_topk_sorted_postprocess_kernel(
     ti_in_ptr,
     ti_out_ptr,
     select_num_idx_ptr,
-    seq_lens,
+    seq_lens_ptr,
     total_q,
     decode_query_len,
     stride_seq,
@@ -450,7 +450,7 @@ def _index_topk_sorted_postprocess_kernel(
     cols = tl.arange(0, TILE)
     request = rows // decode_query_len
     offset = rows % decode_query_len
-    seq_len = tl.load(seq_lens + request * stride_seq, rows < total_q, other=0)
+    seq_len = tl.load(seq_lens_ptr + request * stride_seq, rows < total_q, other=0)
     kv_len = tl.maximum(seq_len - decode_query_len + offset + 1, 0)
     num_blocks = (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     mask = (rows[:, None] < total_q) & (cols[None, :] < TOPK)
@@ -810,7 +810,14 @@ def decode_index_postprocess_sorted(
     init_blocks: int = 0,
     local_blocks: int = 0,
 ) -> None:
-    """Order valid block IDs in one kernel, preserving output-buffer strides."""
+    """Write sorted INT32 IDs/counts into the caller's disjoint NPU buffers.
+
+    ``raw`` is INT32/INT64 [H, B*Q, K]; ``seq_lens`` is INT32/INT64 [B]
+    including Q query tokens. Outputs have shapes [H, B*Q, K] and [H, B*Q].
+    Indexer CP supplies contiguous outputs; legacy callers keep their existing
+    stride contract. Producers bound IDs below 2**24 and exclude forced pages
+    from ordinary candidates. Read-only inputs may be strided.
+    """
     heads, tokens, topk = raw.shape
     if not tokens:
         return

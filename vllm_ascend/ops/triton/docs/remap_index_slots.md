@@ -1,33 +1,27 @@
 # Remap Index K slots
 
-## Function and interface
+`remap_index_slots(source, output, shards, rank)` writes owner-local token slots
+into the caller's persistent output and returns it. Inputs are disjoint,
+equal-length contiguous 1-D INT32/INT64 tensors on one NPU;
+`shards > 0` and `0 <= rank < shards`. Source is read-only.
 
-`remap_index_slots(source, output, shards, rank)` writes and returns the
-caller-owned output vector. The metadata builder supplies equal-length,
-disjoint contiguous int32/int64 vectors on one device, a positive shard count
-and `0 <= rank < shards`. Source is read-only; output is written in place and
-its address is preserved for graph replay.
+For nonnegative slot `s`, page `p = s // 128` belongs to rank `p % shards`.
+The owner writes `(p // shards) * 128 + s % 128`; negative and nonowner slots
+write `-1`. Larger scheduling spans contain consecutive local pages.
 
-For a nonnegative source slot `s`, page `p = s // 128` belongs to rank
-`p % shards`. Its owner writes `(p // shards) * 128 + s % 128`; every other rank
-and every negative input slot writes `-1`. A scheduling block's local pages
-remain consecutive for n>1. Empty vectors perform no launch.
+`AscendMiniMaxM3IndexerMetadataBuilder` validates page/TP geometry, reads the
+Index K group's native slot mapping and slices its separate persistent INT64
+output to the same length. Raw slots derive from allocated scheduling blocks
+before sharding. This call chain guarantees the contract without duplicate
+runtime checks. Empty inputs launch nothing; output addresses remain stable.
 
-The builder guarantees this input contract; the Python entry computes tiling and grid.
-There is one launchable Triton kernel, with no extra forwarding kernel.
-MiniMax-M3.1-Flash uses this entry for Decode, Prefill and mixed batches,
-including zero-active-Decode rows and graph padding. History lengths use
-the shared `build_local_key_lengths` entry; Index K reads its group's native
-block table, with the existing page expansion when a manager block holds
-more than one local kernel page.
-
-## Validation and compilation
+The physical page size 128 matches the MSA Index K cache/scoring layout.
+A conservative power-of-two tile of 256 bounds each program's live slot,
+page and owner vectors; it is independent of page geometry, not a tuned optimum.
+Only shard count, page size and tile are constexpr; rank and slot count are
+runtime arguments. Warmup and graph capture use the same public wrapper.
 
 `test_indexer_dcp_group_slots_on_graph_replay` in
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`
-checks exact slot values, actual cache writes, differing group IDs/spans,
-padding and replay addresses with an independent PyTorch oracle.
-
-Slots retain 256-element tiles to bound each vector program's live state.
-Shard count specializes; rank and
-slot count do not. No scoring, communication or model configuration is changed.
+checks TP2/TP4, shared/split tables, cross-page writes, padding and replay
+addresses against an independent PyTorch oracle.

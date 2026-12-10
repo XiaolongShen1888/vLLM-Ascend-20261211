@@ -541,6 +541,8 @@ def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
                 if is_index
                 else make_full_spec(block_size=span)
             )
+            remote = make_pp_metadata(layer_dcp_sizes=[remote_shards])
+            assert thread._get_attention_dcp_sizes(spec, 0, remote) == (shards, remote_shards)
             block_ids = index_ids if is_index else main_ids
             scale = span // (128 * shards)
             values = positions + 10000 * (component + 1) + (0 if is_index else rank)
@@ -1418,38 +1420,6 @@ def test_per_layer_width_separates_topology_and_block_mapping_caches():
     thread._build_transfer_block_buckets(remote, pairs[0], ranks[0], 1, 1, {"request": make_req_meta()}, {})
     assert thread._compute_group_block_ids.call_count == 2
     assert [call.args[2] for call in thread._compute_group_block_ids.call_args_list] == [1, 4]
-
-
-def test_execute_bucket_keeps_remote_layer_layout_address_caches_separate():
-    thread = make_thread(engine=MagicMock())
-    remote = make_pp_metadata(layer_names=["index.0", "index.1"], layer_dcp_sizes=[1, 4])
-    entries = {0: {(0, 0): [("request", [10], [20])], (1, 1): [("request", [10], [30])]}}
-
-    def append_addresses(**kwargs):
-        pair = next(iter(kwargs["transfer_entries_by_layer"]))
-        kwargs["src_list"].append(np.array([1000 + pair[1]], dtype=np.uint64))
-        kwargs["dst_list"].append(np.array([2000 + pair[1]], dtype=np.uint64))
-        kwargs["length_list"].append(np.array([128], dtype=np.uint64))
-
-    thread._append_spec_transfer_addresses = MagicMock(side_effect=append_addresses)
-    thread.engine.batch_transfer_sync_read.return_value = 0
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
-    assert thread._append_spec_transfer_addresses.call_count == 2
-    thread.engine.batch_transfer_sync_read.assert_called_once_with(
-        "10.0.0.1:9000", [1000, 1001], [2000, 2001], [128, 128]
-    )
-
-
-@pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("local_on,remote_on", [(False, False), (False, True), (True, False), (True, True)])
-def test_indexer_cp_width_is_per_layer_with_ordinary_dcp_one(tp, local_on, remote_on):
-    spec = replace(
-        make_sfa_indexer_spec(block_size=128 * tp, replication_size=1), indexer_cp_size=tp if local_on else 1
-    )
-    remote = make_pp_metadata(layer_dcp_sizes=[tp if remote_on else 1])
-    for rank in range(tp):
-        thread = make_thread(tp_size=tp, tp_rank=rank, dcp_size=1, dcp_rank=0)
-        assert thread._get_attention_dcp_sizes(spec, 0, remote) == (tp if local_on else 1, tp if remote_on else 1)
 
 
 def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:

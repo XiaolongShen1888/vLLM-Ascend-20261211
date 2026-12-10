@@ -51,6 +51,7 @@ from .mooncake_v2.helpers import (
     make_sfa_indexer_spec,
 )
 from .mooncake_v2.test_pull_scheduler import heartbeat_request
+from .mooncake_v2.test_pull_worker import make_thread as make_base_thread
 from .test_dsa_pd_mooncake_connector_v2 import make_reader
 from .test_sfa_pd_rd2h_connector import _make_layer, _make_tail_read_thread
 
@@ -569,8 +570,11 @@ def test_real_bucket_direct_hbm_and_host_landing_share_completion(tokens, pipeli
     assert all(not bank.completion_pending for bank in getattr(reader, "_dsa_pd_mooncake_staging_banks", []))
 
 
-@pytest.mark.parametrize("invalid", [None, "count", "same_width"])
-def test_bucket_groups_remote_dcp_layouts_with_real_addresses(invalid):
+@pytest.mark.parametrize(
+    "factory,invalid",
+    [(make_thread, None), (make_thread, "count"), (make_thread, "same_width"), (make_base_thread, None)],
+)
+def test_bucket_groups_remote_dcp_layouts_with_real_addresses(factory, invalid):
     names = [f"model.layers.{i}.self_attn" for i in range(3)]
     local = [torch.full((10, 4, 16, 4), -1, dtype=torch.bfloat16) for _ in names]
     remote = [
@@ -580,8 +584,9 @@ def test_bucket_groups_remote_dcp_layouts_with_real_addresses(invalid):
     local_bases = [t.data_ptr() for t in local]
     remote_bases = [t.data_ptr() for t in remote]
     reader = MagicMock()
-    thread = make_thread(
+    thread = factory(
         staging_reader=reader,
+        engine=MagicMock(),
         kv_cache_specs=[make_full_spec(num_kv_heads=4)],
         layer_names=names,
         spec_indices=[0, 0, 0],
@@ -622,17 +627,17 @@ def test_bucket_groups_remote_dcp_layouts_with_real_addresses(invalid):
     expected_remote = [remote_bases[i] + b * 128 for i in (0, 2) for b in (3, 4)] + [remote_bases[1] + 8 * 512]
     expected_lengths = [128] * 4 + [1024]
 
-    def read(session, destinations, sources, lengths, request):
+    def read(session, destinations, sources, lengths, *request):
         assert (destinations, sources, lengths) == (expected_local, expected_remote, expected_lengths)
         for dst, src, length in zip(destinations, sources, lengths, strict=True):
             ctypes.memmove(dst, src, length)
         return 0
 
-    reader.batch_transfer_sync_read.side_effect = read
+    transfer = reader.batch_transfer_sync_read if factory is make_thread else thread.engine.batch_transfer_sync_read
+    transfer.side_effect = read
     thread._execute_tp_transfer_bucket(0, 0, 0, 1, 4, 1, metadata, entries)
-    reader.batch_transfer_sync_read.assert_called_once_with(
-        "10.0.0.1:9000", expected_local, expected_remote, expected_lengths, "r"
-    )
+    args = ("10.0.0.1:9000", expected_local, expected_remote, expected_lengths)
+    transfer.assert_called_once_with(*args, *(("r",) if factory is make_thread else ()))
     for i in (0, 2):
         expected = torch.full_like(local[i], -1)
         expected[1:3, :1] = remote[i][3:5]
