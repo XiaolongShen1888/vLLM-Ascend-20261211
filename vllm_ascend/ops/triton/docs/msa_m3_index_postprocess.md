@@ -21,58 +21,9 @@
   identify the tested revision/device; importability does not establish validation.
   The interface supports single-token decode and uniform multi-token decode.
 
-## Indexer decode context parallelism
-
-Each layer uses the table and token slots of its native cache group. An Index K
-group with a final token span `S` has `n = S / (128 × TP)` local pages per block
-on each rank. For `n=1` the Indexer reads the group table directly. Otherwise
-block `b` expands to pages `b*n+j` in ascending order for Prefill and Decode.
-Every rank loads the full Index Q projection weights. With interleave `I = 128`,
-the Index K cache page containing position `t` belongs to rank `(t // I) % TP`.
-The slot remapping kernel emits the local write slot on the owner and `-1` for
-padding or a nonowner.
-
-`build_index_decode_metadata` builds the local Index K page IDs and Decode
-context lengths while remapping the entire batch's slots in one launch, including
-Prefill slots in mixed batches. Batches without active Decode rows retain the
-independent `remap_index_slots` entry. Each local column `c` corresponds to global
-sparse page `((c // stripe) * shards + rank) * stripe + c % stripe`, where `stripe = I // 128`.
-The fused kernel compacts complete nonnegative history pages in order into preallocated scoring buffers,
-with padding values zero for physical pages and `-1` for logical IDs.
-`test_fused_index_decode_metadata_matches_torch_on_replay` checks integer values
-against an independent PyTorch oracle and stable addresses at page boundaries,
-with strided inputs, multiple local pages per block and changed replay inputs.
-
-With MiniMax Indexer decode CP enabled, a CANN package exposing fused TopK
-can score and select up to `topk` owner-local pages with `return_choice=2`.
-The native result contains compact column IDs and corresponding FP32 scores.
-Newer CANN packages also return per-row counts. For ascending logical IDs,
-the native smaller-column tie break selects the smaller logical ID.
-`pack_native_index_candidates` maps each selected column to its global logical
-ID and masks forced or invisible pages per query in one kernel. Both forcing
-attributes on the native call are zero; the TP merge restores forced blocks.
-For a decode step of at most 128 queries per request, the latest compact page
-lies at or before its first query's forced current page. When a query has `F` forced pages, removing
-at most `F` of the `topk` native results still supplies the `topk - F` budget,
-or all eligible pages when fewer exist.
-
-When fusion cannot supply scores or its query/forced-page limits are exceeded,
-the installed CANN score operator or device Triton scorer scores each rank's
-own pages up to each query's causal end. This includes unforced partial pages.
-Each rank applies initial and local score priorities before candidate selection.
-
-After TP AllGather, `merge_index_candidates` merges the candidates for the
-local main KV heads, restores the configured initial and recent pages once per
-query, and emits ascending IDs, valid counts and trailing `-1` padding.
-For four index heads
-and K=16, each destination head merges 32 candidates at TP2 or 64 at TP4.
-One kernel orders candidates by score and logical ID, restores forced pages
-and emits the ID-sorted output and counts for the rank's main KV heads.
-
 ## Parameters
 
-For `index_decode_topk_fused`, all parameters are required except
-`init_blocks` and `local_blocks`, which default
+All parameters are required except `init_blocks` and `local_blocks`, which default
 to zero, and keyword-only `sort_indices`, which defaults to False.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
