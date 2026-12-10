@@ -43,6 +43,7 @@ from vllm.utils.import_utils import import_from_path
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseForCausalLM
+from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
 from vllm_ascend.utils import is_vl_model
 
 
@@ -209,6 +210,7 @@ class MiniMaxM3SparseForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        get_indexer_cp_size(vllm_config)
         config = vllm_config.model_config.hf_config
         self.config = config
         self.quant_config = vllm_config.quant_config

@@ -23,16 +23,26 @@ from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, merg
 
 
 @pytest.mark.parametrize("topk,rows", [(16, 48), (2048, 2)])
-@pytest.mark.parametrize("owner", [None, 2])
-def test_shared_index_merge_matches_torch(topk, rows, owner):
-    world = 4
+@pytest.mark.parametrize(
+    "world,owner,presorted",
+    [(1, None, False), (1, 0, True), (2, None, False), (2, 1, False), (4, None, False), (4, 2, False)],
+)
+def test_shared_index_merge_matches_torch(topk, rows, world, owner, presorted):
     scores = torch.randn(world, rows, topk, generator=torch.Generator().manual_seed(219))
     ids = (torch.arange(topk)[None, None] * world + torch.arange(world)[:, None, None]).expand_as(scores).int().clone()
     scores[:, 0] = 0  # Exact ties use the smaller global ID.
     scores[0, 1, :3] = torch.tensor([float("nan"), float("inf"), -float("inf")])
     ids[-1, 1, :3] = -1
+    if rows > 2:
+        scores[:, 2] = -torch.inf
+    if presorted:
+        valid = (ids >= 0) & torch.isfinite(scores)
+        order = torch.argsort(torch.where(valid, scores, -torch.inf), dim=-1, descending=True, stable=True)
+        ids, scores = torch.gather(ids, -1, order), torch.gather(scores, -1, order)
     packed = torch.stack((ids, scores.view(torch.int32)), dim=-1).view(world * rows, topk, 2).npu()
-    actual = merge_packed_candidates(packed, rows, world, topk, local_rank=owner)
+    actual = merge_packed_candidates(
+        packed, rows, world, topk, local_rank=owner, presorted=presorted, owner_sharded=presorted
+    )
     expected = torch.full((rows, 1, topk), -1, dtype=torch.int32)
     for row in range(rows):
         choices = sorted(

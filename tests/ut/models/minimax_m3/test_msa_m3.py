@@ -21,7 +21,11 @@ from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
+from vllm_ascend.models.minimax_m3 import (
+    MiniMaxM3SparseAttention,
+    MiniMaxM3SparseForCausalLM,
+    MiniMaxM3SparseForConditionalGeneration,
+)
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module
 from vllm_ascend.models.minimax_m3.minimax_m3 import (
     _cast_for_cache,
@@ -939,7 +943,7 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     config.parallel_config.tensor_parallel_size = tp
     config.parallel_config.cp_kv_cache_interleave_size = 128
     for name, value in (
-        ("get_minimax_indexer_cp_size", lambda _: tp),
+        ("get_indexer_cp_size", lambda _: tp),
         ("get_tensor_model_parallel_rank", lambda: rank),
         ("_USE_ASCENDC_INDEX_SCORE_PREFILL", False),
         ("_USE_ASCENDC_INDEX_SCORE_DECODE", cann),
@@ -1648,7 +1652,7 @@ def test_indexer_cp_uses_native_projection_entry(
         packed_modules_mapping={},
     )
     mock_get_vllm_config.return_value.lora_config = SimpleNamespace(target_modules=targets) if lora else None
-    monkeypatch.setattr("vllm_ascend.models.minimax_m3.minimax_m3.get_minimax_indexer_cp_size", lambda _: 2)
+    monkeypatch.setattr("vllm_ascend.models.minimax_m3.minimax_m3.get_indexer_cp_size", lambda _: 2)
     if not mixed:
         quant_config.quant_description = dict.fromkeys(quant_config.quant_description, "W8A8_DYNAMIC")
 
@@ -1705,24 +1709,93 @@ def test_indexer_linear_weight_loader_uses_first_index_k_shard_for_all_ranks() -
     assert torch.equal(param.data[2:3], loaded_weight[:1])
 
 
+@pytest.mark.parametrize("model_cls", [MiniMaxM3SparseForCausalLM, MiniMaxM3SparseForConditionalGeneration])
 @pytest.mark.parametrize(
-    ("tp", "dcp", "flag", "expected"), [(1, 1, True, 1), (2, 1, True, 2), (4, 1, True, 4), (4, 4, False, 1)]
+    "mode,tp,error",
+    [
+        ("modern", 2, None),
+        ("modern", 4, None),
+        ("legacy", 2, None),
+        ("legacy", 4, None),
+        ("consumer", 2, None),
+        ("consumer", 4, None),
+        ("both", 2, None),
+        ("both", 4, None),
+        ("modern", 1, "TP2 or TP4"),
+        ("modern", 8, "TP2 or TP4"),
+        ("missing_frequency", 4, "all-MSA"),
+        ("mixed", 4, "all-MSA"),
+        ("dense", 4, "all-MSA"),
+        ("wrong_heads", 4, "four index heads"),
+        ("block", 4, "--block-size 128"),
+        ("interleave_default", 4, "set these explicitly"),
+        ("interleave", 4, "--cp-kv-cache-interleave-size 128"),
+        ("dcp", 4, "DCP=1"),
+        ("pcp", 4, "PCP=1"),
+        ("producer", 4, "dedicated prefill producer"),
+        ("off", 1, None),
+        ("off", 8, None),
+        ("missing_switch", 4, None),
+    ],
 )
-def test_flash_index_shards_follow_attention_config(tp, dcp, flag, expected):
+def test_indexer_cp_validates_before_text_and_vl_model_loading(monkeypatch, model_cls, mode, tp, error):
     text = SimpleNamespace(num_hidden_layers=2, index_n_heads=4, layer_types=["minimax_m3_sparse"] * 2)
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp, decode_context_parallel_size=dcp),
-        attention_config=SimpleNamespace(indexer_decode_cp=flag),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]), hf_text_config=text
+        model_config=SimpleNamespace(hf_text_config=text),
+        attention_config=SimpleNamespace(indexer_decode_cp=mode != "off"),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=128,
         ),
+        cache_config=SimpleNamespace(block_size=128),
+        kv_transfer_config=None,
     )
-    assert msa_m3_module.get_minimax_indexer_cp_size(config) == expected
-    text.sparse_attention_config = {"sparse_num_index_heads": 4}
-    assert msa_m3_module.get_minimax_indexer_cp_size(config) == 1
-    text.sparse_attention_config = {}
-    text.layer_types[0] = "full_attention"
-    assert msa_m3_module.get_minimax_indexer_cp_size(config) == 1
+    if mode == "legacy":
+        text.sparse_attention_config = {"sparse_num_index_heads": 4, "sparse_attention_freq": [1, 1]}
+    elif mode == "missing_frequency":
+        text.sparse_attention_config = {"sparse_num_index_heads": 4}
+    elif mode == "mixed":
+        text.layer_types[0] = "full_attention"
+    elif mode == "dense":
+        text.layer_types = ["full_attention"] * 2
+    elif mode == "wrong_heads":
+        text.index_n_heads = 8
+    elif mode == "block":
+        config.cache_config.block_size = 64
+    elif mode in ("interleave", "interleave_default"):
+        config.parallel_config.cp_kv_cache_interleave_size = 64 if mode == "interleave" else 1
+    elif mode == "dcp":
+        config.parallel_config.decode_context_parallel_size = 2
+    elif mode == "pcp":
+        config.parallel_config.prefill_context_parallel_size = 2
+    elif mode in ("producer", "consumer", "both"):
+        config.kv_transfer_config = SimpleNamespace(
+            is_kv_producer=mode in ("producer", "both"), is_kv_consumer=mode in ("consumer", "both")
+        )
+    elif mode in ("off", "missing_switch"):
+        config.model_config = config.parallel_config = config.cache_config = object()
+        if mode == "missing_switch":
+            del config.attention_config
+
+    class ValidationCompleted(RuntimeError):
+        pass
+
+    before = dict(vars(config.parallel_config)) if isinstance(config.parallel_config, SimpleNamespace) else None
+    real_get_size = msa_m3_module.get_indexer_cp_size
+
+    def validate_then_stop(cfg):
+        assert real_get_size(cfg) == (1 if mode in ("off", "missing_switch") else tp)
+        raise ValidationCompleted
+
+    # Stop before weight allocation. Invalid ON must raise from real validation;
+    # a silent CP1 return would reach the sentinel and fail these cases.
+    monkeypatch.setattr(sys.modules[model_cls.__module__], "get_indexer_cp_size", validate_then_stop)
+    with pytest.raises(ValueError if error else ValidationCompleted, match=error):
+        model_cls.__init__(object.__new__(model_cls), vllm_config=config)
+    if before is not None:
+        assert vars(config.parallel_config) == before
 
 
 @pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])

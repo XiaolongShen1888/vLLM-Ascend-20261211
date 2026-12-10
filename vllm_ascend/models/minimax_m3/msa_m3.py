@@ -71,13 +71,51 @@ from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
-from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
+
+
+def get_indexer_cp_size(vllm_config: VllmConfig) -> int:
+    """Validate MiniMax Indexer CP before returning its TP shard count."""
+    attention = getattr(vllm_config, "attention_config", None)
+    if not getattr(attention, "indexer_decode_cp", False):
+        return 1
+
+    # Import at use time to reuse model construction without a module import cycle.
+    from vllm_ascend.models.minimax_m3.minimax_m3 import _sparse_attention_layer_ids
+
+    model = vllm_config.model_config
+    text = model.hf_text_config
+    sparse = getattr(text, "sparse_attention_config", None) or {}
+    index_heads = sparse.get("sparse_num_index_heads") if sparse else getattr(text, "index_n_heads", None)
+    if (
+        index_heads != 4
+        or text.num_hidden_layers <= 0
+        or _sparse_attention_layer_ids(text) != set(range(text.num_hidden_layers))
+    ):
+        raise ValueError("MiniMax indexer_decode_cp requires an all-MSA model with four index heads.")
+    parallel = vllm_config.parallel_config
+    if parallel.tensor_parallel_size not in (2, 4):
+        raise ValueError(f"MiniMax indexer_decode_cp requires TP2 or TP4; got TP{parallel.tensor_parallel_size}.")
+    if (
+        vllm_config.cache_config.block_size != _MSA_INDEX_BLOCK_SIZE
+        or parallel.cp_kv_cache_interleave_size != _MSA_INDEX_BLOCK_SIZE
+    ):
+        raise ValueError(
+            f"MiniMax indexer_decode_cp requires --block-size {_MSA_INDEX_BLOCK_SIZE} "
+            f"and --cp-kv-cache-interleave-size {_MSA_INDEX_BLOCK_SIZE}; set these explicitly."
+        )
+    if parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
+        raise ValueError("MiniMax indexer_decode_cp requires ordinary attention DCP=1 and PCP=1.")
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer:
+        raise ValueError("Disable MiniMax indexer_decode_cp on a dedicated prefill producer.")
+    return parallel.tensor_parallel_size
 
 
 @lru_cache
@@ -336,7 +374,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        shards = get_minimax_indexer_cp_size(vllm_config)
+        shards = get_indexer_cp_size(vllm_config)
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size * shards,
             indexer_cp_size=shards,
@@ -413,7 +451,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             device=device,
         )
         self.block_size = kv_cache_spec.block_size
-        self.index_page_shards = get_minimax_indexer_cp_size(vllm_config)
+        self.index_page_shards = get_indexer_cp_size(vllm_config)
         self._init_reorder_batch_threshold(
             1, supports_spec_as_decode=True, supports_dcp_with_varlen=self.index_page_shards > 1
         )

@@ -13,7 +13,6 @@ MAX_FUSED_TOPK = 2048
 # The native M3 local TopK has 16 entries. Other small shapes keep their route.
 SMALL_FUSED_TOPK = 16
 # Pad small sorts to 32 lanes; the output still contains exactly topk entries.
-MIN_MERGE_BLOCK = 32
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
@@ -628,9 +627,10 @@ def merge_packed_candidates(
         init_device_properties_triton()
         cores = get_vectorcore_num()
         programs = min(rows, cores)
-        block = max(MIN_MERGE_BLOCK, triton.next_power_of_2(world_size * local_k)) if small_topk else MAX_FUSED_TOPK
+        block = triton.next_power_of_2(world_size * local_k) if small_topk else MAX_FUSED_TOPK
         if (
             presorted
+            and not small_topk
             and owner_sharded
             and local_rank is not None
             and 0 <= local_rank < world_size

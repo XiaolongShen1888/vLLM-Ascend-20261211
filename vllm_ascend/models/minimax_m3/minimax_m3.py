@@ -120,12 +120,13 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _get_minimax_m3_dense_backend,
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
+    get_indexer_cp_size,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, get_minimax_indexer_cp_size, vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -265,7 +266,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
         vllm_config = get_current_vllm_config()
-        replicate_index_query = get_minimax_indexer_cp_size(vllm_config) > 1
+        replicate_index_query = get_indexer_cp_size(vllm_config) > 1
         self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
         self._use_fused_qkv_indexer = _use_fused_qkv_indexer(quant_config, prefix)
@@ -415,7 +416,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         block_size = vllm_config.cache_config.block_size
-        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
+        indexer_cp = get_indexer_cp_size(vllm_config)
         if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             # Match Index K's logical span in the native unified cache.
             block_size *= indexer_cp
@@ -1569,6 +1570,7 @@ class MiniMaxM3SparseForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        get_indexer_cp_size(vllm_config)
         config = _get_text_config(vllm_config)
         quant_config = vllm_config.quant_config
         self.config = config

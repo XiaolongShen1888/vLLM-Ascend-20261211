@@ -3,7 +3,9 @@ entries:
   - category: feature
     text: >-
       MiniMax-M3.1-Flash can shard Index K across tensor-parallel ranks on A3.
-      Enable it on Decode with attention_config.indexer_decode_cp.
+      Enable it on Decode with attention_config.indexer_decode_cp,
+      TP2 or TP4, and explicit --block-size 128 and --cp-kv-cache-interleave-size 128.
+      Unsupported Indexer CP configurations fail at model initialization instead of falling back to CP1.
       The main KV cache remains unsharded along the sequence. Dedicated prefill leaves the option disabled.
       Decode uses native KV cache groups for main KV and sharded Index K.
     model: minimax-m3.1-flash
