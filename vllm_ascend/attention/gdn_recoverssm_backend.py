@@ -294,12 +294,13 @@ def _try_load_ascendc_backend(config: Any, *, strict: bool) -> GDNRecoverSSMOps 
 
     hk = hf.linear_num_key_heads // tp
     hv = hf.linear_num_value_heads // tp
+    gqa = hv // hk if hk > 0 and hv % hk == 0 else 0
     window = num_spec + 1
     state_dtype = _gdn_checkpoint_dtype(config)
     supported = (
         state_dtype == torch.bfloat16
-        and hk == 8
-        and hv == 24
+        and gqa in (2, 3)
+        and 1 <= hv <= 32
         and hf.linear_key_head_dim == 128
         and hf.linear_value_head_dim == 128
         and window == 4
@@ -372,8 +373,12 @@ def initialize_gdn_recoverssm_layers(layers: Sequence[Any], vllm_config: Any = N
     if mode in ("auto", "ascendc"):
         ops = _try_load_ascendc_backend(config, strict=(mode == "ascendc"))
         if ops is not None:
+            hf = config.model_config.hf_text_config
+            tp = config.parallel_config.tensor_parallel_size
             logger.info_once(
-                "GDN RecoverSSM using AscendC backend (family=A3, state_dtype=bfloat16, hk/hv=8/24, order=backward)"
+                "GDN RecoverSSM using AscendC backend (family=A3, state_dtype=bfloat16, hk/hv=%d/%d, order=backward)",
+                hf.linear_num_key_heads // tp,
+                hf.linear_num_value_heads // tp,
             )
 
     if ops is None:

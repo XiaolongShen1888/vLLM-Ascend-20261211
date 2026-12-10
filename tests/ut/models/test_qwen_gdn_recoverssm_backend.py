@@ -170,7 +170,8 @@ def test_invalid_a5_contract_is_an_initialization_error(monkeypatch, invalid):
         provider.resolve_recovery_contract(config)
 
 
-def test_a3_ascendc_backend_selection_and_strict_mode(monkeypatch):
+@pytest.mark.parametrize(("tp", "total_hv"), [(2, 48), (2, 32), (1, 32)])
+def test_a3_ascendc_backend_selection_and_strict_mode(monkeypatch, tp, total_hv):
     _patch_env(monkeypatch, AscendDeviceType.A3, torch.bfloat16)
     monkeypatch.delenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", raising=False)
     verify_fn, compact_fn, commit_fn = Mock(), Mock(), Mock()
@@ -186,8 +187,8 @@ def test_a3_ascendc_backend_selection_and_strict_mode(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend.ops.gdn_recoverssm_ascendc", fake_mod)
     monkeypatch.setattr("vllm_ascend.attention.gdn._refresh_recurrent_gate_bias", lambda _: None, raising=False)
 
-    cfg = _make_qwen4_exp_config(tp=2, dtype="bfloat16")
-    cfg.model_config.hf_text_config.linear_num_value_heads = 48
+    cfg = _make_qwen4_exp_config(tp=tp, dtype="bfloat16")
+    cfg.model_config.hf_text_config.linear_num_value_heads = total_hv
     layers = [NS(use_gdn_recoverssm=True, vllm_config=cfg)]
     ops = provider.initialize_gdn_recoverssm_layers(layers, cfg)
     assert ops is not None
