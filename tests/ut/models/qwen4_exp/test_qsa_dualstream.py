@@ -215,14 +215,45 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(monkeyp
     expected_iq = reference_index[:, :4].reshape(2, 2, 2) * 0.5 + 0.25
     expected_ik = reference_index[:, 4:].reshape(2, 1, 2)
 
-    def run(hidden, positions, query, key, value, output, **kwargs):
-        assert query is key is value is None
-        torch.testing.assert_close(kwargs["qkv"], reference_main)
+    side = SimpleNamespace(
+        num_actual_tokens=2,
+        token_to_req=torch.zeros(2, dtype=torch.int32),
+        logical_positions=positions,
+        seq_lens=torch.tensor([2]),
+    )
+    main_meta = SimpleNamespace(num_actual_tokens=2, slot_mapping=torch.arange(2))
+    layer.indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    layer.indexer.token_topk, layer.indexer.compress_ratio = 3, 1
+    layer.indexer.skip_topk = False
+    layer.topk_indices_buffer = torch.zeros(2, 3, dtype=torch.int32)
+    layer.kv_cache = (torch.zeros(1, 128, 1, 2, dtype=dtype), torch.zeros(1, 128, 1, 2, dtype=dtype))
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={layer.layer_name: layer}, attn_metadata={layer.layer_name: main_meta, "raw": side}
+        ),
+    )
+
+    def index_forward(hidden, positions, out, **kwargs):
         torch.testing.assert_close(kwargs["projected_index_query"], expected_iq)
         torch.testing.assert_close(kwargs["projected_index_key"], expected_ik)
-        q, k, v, gate = layer._project_qkv_gate(kwargs["qkv"], positions, gate_out=kwargs["gate"])
-        output.copy_((q + k.repeat(1, 2) + v.repeat(1, 2)).view_as(output))
+        return out, None
 
-    layer._run_qsa = run
+    def store(cache, slots, rows):
+        cache[0, slots] = rows
+
+    def attend(owner, query, cache, meta, output, **kwargs):
+        torch.testing.assert_close(query.flatten(1), ref_q)
+        torch.testing.assert_close(cache[0][0, :2].flatten(1), ref_k)
+        torch.testing.assert_close(cache[1][0, :2].flatten(1), ref_v)
+        output.copy_((query.flatten(1) + ref_k.repeat(1, 2) + ref_v.repeat(1, 2)).view_as(output))
+
+    layer.indexer.forward = index_forward
+    layer.impl = qsa.AscendQSAImpl(2, 2, 1, 1, "auto")
+    layer.impl.forward = attend
+    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
     expected = (ref_q + ref_k.repeat(1, 2) + ref_v.repeat(1, 2)) * torch.sigmoid(ref_gate)
     torch.testing.assert_close(layer(positions, hidden), expected, rtol=0, atol=0)
