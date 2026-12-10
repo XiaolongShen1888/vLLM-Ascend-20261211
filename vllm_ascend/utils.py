@@ -142,9 +142,20 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
+def get_model_dcp_validator(model_config: Any):
+    """Look up model-specific DCP checks without loading the model implementation."""
+    from vllm_ascend.models.qwen4_exp import qsa_dcp
+
+    return qsa_dcp if qsa_dcp.supports_dcp(model_config) else None
+
+
 def model_supports_dcp(model_config: Any) -> bool:
-    """Whether the model enables MLA or uses Ascend SFA attention."""
-    return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)
+    """Whether the model's attention backend supports DCP."""
+    return (
+        getattr(model_config, "use_mla", False)
+        or model_uses_sfa_sparse(model_config)
+        or get_model_dcp_validator(model_config) is not None
+    )
 
 
 def extract_dsv4_layer_index(config: Any, layer_name: str) -> int:

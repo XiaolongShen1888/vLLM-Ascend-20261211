@@ -195,14 +195,17 @@ def load_builder(*, full_graph=False):
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
 
     source = MODEL_DIR / "qsa.py"
-    builder = next(
+    definitions: list[ast.stmt] = [
         n
         for n in ast.parse(source.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.ClassDef) and n.name == "AscendQSAMetadataBuilder"
-    )
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in ("AscendQSAMetadataBuilder", "_qsa_cp_layout")
+    ]
 
     class Base:
         kv_cache_spec = None
+
+        def __init__(self, spec, names, config, device):
+            self.vllm_config = config
 
         def build(self, _, common, *args, **kwargs):
             return SimpleNamespace(
@@ -223,14 +226,16 @@ def load_builder(*, full_graph=False):
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
         CommonAttentionMetadata=object,
+        VllmConfig=object,
         torch=torch,
         build_qsa_request_plan=plan,
     )
-    exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
-    builder_cls = namespace["AscendQSAMetadataBuilder"]
-    instance = builder_cls.__new__(builder_cls)
-    instance.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    return instance, plans
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), namespace)
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    return namespace["AscendQSAMetadataBuilder"](None, [], config, "cpu"), plans
 
 
 def test_metadata_builder_keeps_decode_capture_on_gbsa():

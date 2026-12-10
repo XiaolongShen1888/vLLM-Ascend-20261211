@@ -36,12 +36,14 @@ from vllm_ascend.platform import (
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
     _validate_target_dcp_config,
+    adjust_dcp_kv_cache_interleave_size,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
+    model_supports_dcp,
     vllm_version_is,
 )
 
@@ -96,6 +98,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     draft_parallel_config = deepcopy(worker.vllm_config.parallel_config)
     draft_parallel_config.decode_context_parallel_size = draft_dcp_size
     worker.model_runner = SimpleNamespace(
+        cp_interleave=1,
         speculator=SimpleNamespace(
             vllm_config=worker.vllm_config,
             draft_vllm_config=SimpleNamespace(parallel_config=draft_parallel_config),
@@ -125,6 +128,8 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
 
     worker.set_kv_cache_layout("LBNHC", config.parallel_config.cp_kv_cache_interleave_size)
     assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 384
+    assert worker.model_runner.cp_interleave == 384
+    assert draft_parallel_config.cp_kv_cache_interleave_size == (384 if draft_dcp_size > 1 else 1)
     config.cache_config.block_size = 384
     VllmConfig.validate_block_size(config)
 
@@ -405,6 +410,60 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
     )
     with pytest.raises(ValueError, match="DCP.*not supported for GQA/MQA"):
         _validate_target_dcp_config(config)
+
+
+@pytest.mark.parametrize(
+    "architecture,layer_type,heads,supported",
+    [
+        ("Qwen4ExpForCausalLM", "indexed_attention", 8, True),
+        ("Qwen4ExpForConditionalGeneration", "qwen_sparse_attention", 8, True),
+        ("Qwen4ExpMTP", "indexed_attention", 8, True),
+        ("Qwen4ExpForCausalLM", "indexed_attention", None, False),
+        ("LlamaForCausalLM", "indexed_attention", 8, False),
+    ],
+)
+def test_qsa_dcp_support(architecture, layer_type, heads, supported):
+    text = SimpleNamespace(layer_types=[layer_type], indexer_n_heads=heads)
+    assert model_supports_dcp(SimpleNamespace(architecture=architecture, hf_text_config=text)) is supported
+
+
+def _qsa_dcp_config(interleave=None):
+    config = _dcp_kv_transfer_config("AscendStoreConnector", block_size=512, dcp_size=2, interleave=interleave)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.model_config = SimpleNamespace(
+        architecture="Qwen4ExpForCausalLM",
+        hf_text_config=SimpleNamespace(layer_types=["indexed_attention"], indexer_n_heads=8, indexer_compress_ratio=4),
+    )
+    return config
+
+
+@pytest.mark.parametrize("interleave", [None, 128, 1, 2])
+def test_qsa_dcp_interleave(interleave):
+    config = _qsa_dcp_config(interleave)
+    config.kv_transfer_config = None
+    _validate_target_dcp_config(config)
+    if interleave in (1, 2):
+        with pytest.raises(ValueError, match="divisible by compression ratio"):
+            _validate_initial_dcp_kv_interleave(config)
+    else:
+        _validate_initial_dcp_kv_interleave(config)
+    assert config.parallel_config.cp_kv_cache_interleave_size == (interleave or 512)
+
+
+def test_qsa_validates_auto_interleave_after_kv_grouping():
+    config = _qsa_dcp_config()
+    parallel = config.parallel_config
+    _validate_initial_dcp_kv_interleave(config)
+    assert parallel.cp_kv_cache_interleave_size == 1
+    spec = SimpleNamespace(block_size=128, prefix_cacheable=True)
+    group = SimpleNamespace(kv_cache_spec=spec) if vllm_version_is("0.34.0") else spec
+    parallel.decode_context_parallel_size = 4
+    with pytest.raises(ValueError, match="PCP=2, DCP=4"):
+        adjust_dcp_kv_cache_interleave_size(config, [group])
+    assert parallel.cp_kv_cache_interleave_size == 1
+    parallel.decode_context_parallel_size = 2
+    adjust_dcp_kv_cache_interleave_size(config, [group])
+    assert parallel.cp_kv_cache_interleave_size == 128
 
 
 @pytest.mark.parametrize("dcp_size", [2, 16])
