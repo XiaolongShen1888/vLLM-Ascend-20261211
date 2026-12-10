@@ -297,6 +297,25 @@ class Qwen4ExpPreparedInputAdapter:
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
+        head_dim = int(layer.indexer.index_head_dim)
+        block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
+        if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
+            raise ValueError("QSA prepared metadata requires compression ratio 4")
+        graph_rows = int(metadata.num_actual_tokens) if full_graph else rows
+        signature = (
+            field,
+            int(layer.indexer.index_n_heads),
+            head_dim,
+            block_topk,
+            requests,
+            graph_rows,
+            _tensor_storage_signature(lengths),
+            _tensor_storage_signature(query_start_loc),
+        )
+        prepared = prepared_this_step.get(signature)
+        if prepared is not None:
+            setattr(metadata, field, prepared)
+            return
         compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
         residual_lengths = getattr(metadata, "qsa_residual_lengths", None)
         cu_seqlens_q = getattr(metadata, "qsa_cu_seqlens_q", None)
@@ -317,25 +336,6 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=3,
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
-        head_dim = int(layer.indexer.index_head_dim)
-        block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
-        if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
-            raise ValueError("QSA prepared metadata requires compression ratio 4")
-        graph_rows = int(metadata.num_actual_tokens) if full_graph else rows
-        signature = (
-            field,
-            int(layer.indexer.index_n_heads),
-            head_dim,
-            block_topk,
-            requests,
-            graph_rows,
-            _tensor_storage_signature(lengths),
-            _tensor_storage_signature(query_start_loc),
-        )
-        prepared = prepared_this_step.get(signature)
-        if prepared is not None:
-            setattr(metadata, field, prepared)
-            return
         import cann_ops_transformer  # noqa: F401
 
         ops = torch.ops.cann_ops_transformer

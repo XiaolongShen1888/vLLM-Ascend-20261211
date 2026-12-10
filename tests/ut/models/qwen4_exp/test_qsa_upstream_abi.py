@@ -206,8 +206,9 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
         torch.testing.assert_close(call.kwargs["positions"], positions)
 
 
+@pytest.mark.parametrize("precomputed_index", [False, True])
 @pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk"])
-def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode) -> None:
+def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode, precomputed_index) -> None:
     pcp = pcp_mode != "none"
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: pcp_mode in ("row_map", "skip_topk"))
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
@@ -277,6 +278,8 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
     output = torch.empty((2, 2, 4))
     gate = torch.empty_like(output)
 
+    index_query = torch.ones(2, 4, 128) if precomputed_index else None
+    index_key = torch.ones(2, 1, 128) if precomputed_index else None
     layer._run_qsa(
         hidden_states,
         positions,
@@ -286,8 +289,12 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
         output,
         qkv=qkv,
         gate=gate,
+        projected_index_query=index_query,
+        projected_index_key=index_key,
     )
 
+    assert indexer.call_args.kwargs["projected_index_query"] is index_query
+    assert indexer.call_args.kwargs["projected_index_key"] is index_key
     layer._project_qkv_gate.assert_called_once_with(qkv, positions, gate_out=gate)
     torch.testing.assert_close(gate, projected_gate.view_as(gate))
     layer.impl.do_kv_cache_update.assert_called_once()
@@ -994,7 +1001,7 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(monkeypatch, layout, bundl
         qkv = torch.empty((2, width), dtype=torch.bfloat16)
 
     eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(layer, qkv, torch.arange(2))
-    assert eligible == (bundle_available and layout == "contiguous")
+    assert eligible == (layout == "contiguous")
 
 
 @pytest.mark.parametrize("layout", ["PA_BBND", "PA_BNBD"])

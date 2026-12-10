@@ -151,8 +151,7 @@ def test_unsupported_compression_ratio_preserves_normalize_and_store_order(monke
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     layer.compress_ratio = 8
-    layer._fused_norm_rope_eligible = lambda *args: True
-    layer._fused_compression_eligible = lambda *args: False
+    layer._fused_norm_rope_eligible = lambda *args: len(args) == 2
     raw_cache = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
     compressed_cache = torch.zeros(1, 4, 1, 128, dtype=torch.bfloat16)
     layer.raw_key_cache = SimpleNamespace(key_cache=raw_cache, rope_position_cache=None)
@@ -331,3 +330,94 @@ def test_joint_store_view_leaves_hnd_on_fallback(monkeypatch, heads):
     assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(
         rows, rows, key_cache, value_cache, torch.arange(4), 4, None, False
     )
+
+
+def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(qsa, "_allow_qsa_source_row_map", lambda _: False)
+    slots = torch.tensor([3, 7])
+    context = SimpleNamespace(local_num_tokens=0, hidden_restore_idx=torch.arange(2))
+    main = SimpleNamespace(num_actual_tokens=0, slot_mapping=slots)
+    raw = SimpleNamespace(
+        num_actual_tokens=0,
+        pcp_context=context,
+        token_to_req=torch.empty(0, dtype=torch.int32),
+        logical_positions=torch.empty(0, dtype=torch.int64),
+        seq_lens=torch.tensor([2]),
+    )
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main": main, "raw": raw}))
+    gathered = torch.arange(8, dtype=torch.float32).view(2, 2, 1, 2) + 1
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+    monkeypatch.setattr(qsa, "all_gather_async", lambda *_a, **_kw: (gathered, None))
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    caches = (torch.zeros(1, 128, 1, 2), torch.zeros(1, 128, 1, 2))
+
+    def store(cache, mapping, rows):
+        cache[0, mapping] = rows
+
+    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
+    indexer = Mock(return_value=(torch.empty(0, 4, dtype=torch.int32), None))
+    indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    indexer.output_width, indexer.skip_topk = 4, False
+    owner = SimpleNamespace(
+        layer_name="main",
+        hisparse_cache=None,
+        indexer=indexer,
+        kv_cache=caches,
+        topk_indices_buffer=torch.empty(0, 4, dtype=torch.int32),
+        _can_fuse_main_kv_store=qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store,
+        impl=qsa.AscendQSAImpl(1, 2, 1, 1, "auto"),
+    )
+    empty = torch.empty(0, 1, 2)
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(owner, empty, torch.empty(0), empty, empty, empty, empty)
+    for i, cache in enumerate(caches):
+        torch.testing.assert_close(cache[0, slots], gathered[:, i])
+        assert torch.count_nonzero(cache) == 4
+    assert indexer.call_args.kwargs["main_key"] is None
+
+
+@pytest.mark.parametrize("position_dims", [1, 2])
+def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims):
+    from unittest.mock import Mock
+
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.compress_ratio, layer.index_head_dim = 4, 128
+    raw = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
+    rope = torch.zeros(1, 8, 1, 3, dtype=torch.int64)
+    compressed = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
+    layer.k_layernorm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(
+        rotary_dim=64,
+        is_neox_style=True,
+        mrope_interleaved=True,
+        mrope_section=[11, 11, 10],
+        _match_cos_sin_cache_dtype=lambda _: torch.zeros(32, 64, dtype=torch.bfloat16),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        slot_mapping=torch.tensor([-1, -1, -1, 0]),
+    )
+    events = []
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(qsa, "try_qsa_compress_groups_norm_rope_store", lambda *_a, **_kw: False)
+    fused = Mock(side_effect=lambda *_a, **_kw: events.append("fused"))
+    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio_fused", fused)
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a: events.append("ring"))
+    layer.normalize_compressed_keys = Mock(side_effect=AssertionError("unnecessary decomposition"))
+    positions = torch.arange(4)
+    if position_dims == 2:
+        positions = positions.repeat(3, 1)
+    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    assert events == ["fused", "ring", "ring"]
+    assert fused.call_args.kwargs["compressed_cache"] is compressed
+    layer.normalize_compressed_keys.assert_not_called()

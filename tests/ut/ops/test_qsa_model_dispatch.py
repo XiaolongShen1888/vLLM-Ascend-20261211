@@ -246,7 +246,7 @@ def test_compression_dispatch_and_ring_order(head_dim, case, with_position_ring)
     assert args[0].shape == (2, 1, head_dim)  # Exclude graph-padding rows.
     assert args[8] == layer.compress_ratio
     assert args[9] is position_ring
-    if head_dim == 128 and case == "eligible":
+    if head_dim == 128 and case in ("eligible", "ratio"):
         assert kwargs["compressed_cache"] is compressed_cache
         assert kwargs["norm_weight"] is layer.k_layernorm.weight
         layer.normalize_compressed_keys.assert_not_called()
@@ -258,3 +258,34 @@ def test_compression_dispatch_and_ring_order(head_dim, case, with_position_ring)
     if with_position_ring:
         expected[-1] = "store_raw_and_positions"
     assert events == expected
+
+
+def test_standalone_main_projection_uses_existing_fusion_and_copies_gate(monkeypatch):
+    fallback = Mock(side_effect=AssertionError("existing fusion was disabled"))
+    base = type("Base", (), {"_project_qkv_gate": fallback})
+    layer = _load_dispatch(
+        "AscendQwen4ExpQSAAttention",
+        {"_main_fused_norm_rope_eligible", "_project_qkv_gate"},
+        base,
+        use_qsa_hotpath=lambda: False,
+    )
+    layer.layer_name = "model.layers.0"
+    layer.attn_output_gate = True
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 256
+    layer.q_size, layer.kv_size = 512, 256
+    layer.q_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.k_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = _rotary()
+    qkv = torch.empty(2, 1536, dtype=torch.bfloat16)
+    gate = torch.empty(2, 2, 256, dtype=torch.bfloat16)
+    result = (torch.empty(2, 512), torch.empty(2, 256), torch.empty(2, 256), torch.full((2, 512), 7.0))
+    fused = Mock(return_value=result)
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", fused, raising=False)
+    new_variant = Mock(side_effect=AssertionError("requires companion bundle"))
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope_with_gate_out", new_variant, raising=False)
+    actual = layer._project_qkv_gate(qkv, torch.arange(2), gate_out=gate)
+    assert all(a is b for a, b in zip(actual[:3], result[:3]))
+    torch.testing.assert_close(gate.flatten(1), result[3].to(gate.dtype))
+    assert actual[3].data_ptr() == gate.data_ptr()
+    fused.assert_called_once()
+    new_variant.assert_not_called()

@@ -680,6 +680,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         qk, _ = self.index_qk_proj(hidden_states)
+        return self.prepare_projected_qk(qk, positions)
+
+    def prepare_projected_qk(self, qk: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Normalize an Indexer projection, including slices of merged weights."""
         q_raw, token_k = qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -794,6 +798,23 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
             )
+        if (
+            not fused
+            and not fp8_quantized
+            and packed_rows is None
+            and source_row_map is None
+            and self._fused_norm_rope_eligible(raw_rows, positions, compressed_cache)
+        ):
+            # Keep main's existing fusion when the optional cache extension is absent.
+            rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            qsa_compress_groups_with_ratio_fused(
+                *compression_args,
+                norm_weight=self.k_layernorm.weight,
+                rotary_cache=rotary_cache,
+                compressed_cache=compressed_cache,
+                norm_eps=self.k_layernorm.variance_epsilon,
+            )
+            fused = True
         if not fused:
             if packed_rows is not None:
                 key_words = packed_rows[:, : self.index_head_dim // 2]
@@ -1708,6 +1729,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and kv_format is QSAKVCacheFormat.BF16
             and indexer_format is QSAIndexerFormat.BF16
             and use_qsa_hotpath()
+            and self.attn_output_gate
             and vllm_config.lora_config is None
             and (
                 can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
@@ -1735,7 +1757,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
             self.qkv_proj, self.indexer.index_qk_proj
         )
-        if (
+        if not self.fuse_indexer_projection and (
             self.hisparse_cache is not None
             or not self.attn_output_gate
             or not use_qsa_hotpath()
@@ -1828,8 +1850,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> bool:
         section = getattr(self.rotary_emb, "mrope_section", None)
         return bool(
-            use_qsa_hotpath()
-            and self.attn_output_gate
+            self.attn_output_gate
             and qkv.dtype == torch.bfloat16
             and qkv.ndim == 2
             and qkv.is_contiguous()
@@ -1882,13 +1903,19 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             rope_dim=self.rotary_emb.rotary_dim,
             weight_offset=1.0,
         )
-        if gate_out is None:
-            return torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+        if gate_out is None or not use_qsa_hotpath():
+            result = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 **op_kwargs,
                 cos_sin=cache,
                 positions=positions,
                 has_gate=True,
             )
+            if gate_out is None:
+                return result
+            q, k, v, projected_gate = result
+            assert projected_gate is not None
+            gate_out.copy_(projected_gate.view_as(gate_out))
+            return q, k, v, gate_out.view(qkv.shape[0], -1)
         flat_gate = gate_out.view(qkv.shape[0], -1)
         q, k, v = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope_with_gate_out(
             **op_kwargs,
@@ -1971,7 +1998,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         skip_topk: bool,
     ) -> bool:
         """Check the LIv2 pack-and-store contract without reading device data."""
-        if not use_qsa_hotpath() or skip_topk:
+        if not use_qsa_hotpath() or skip_topk or num_tokens == 0:
             return False
         if key.ndim not in (2, 3) or value.shape != key.shape:
             return False
@@ -2005,6 +2032,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         prepared_input: PreparedLinearInput | None = None,
         fused_projection: torch.Tensor | None = None,
         index_projection: torch.Tensor | None = None,
+        projected_index_query: torch.Tensor | None = None,
+        projected_index_key: torch.Tensor | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -2031,8 +2060,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # that projection itself; Ascend materializes Q/K/V and gate through
         # the inherited projection before its separate indexer preparation
         # and the existing cache/update transaction.
-        projected_index_query = None
-        projected_index_key = None
         indexer_pcp_payload = None
         main_kv_payload = None
         if fused_projection is not None:
@@ -2163,16 +2190,31 @@ def _qsa_shared_dynamic_quant_with_output(
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
     if layer.fuse_indexer_projection:
         fused_projection, _ = layer.qkv_proj(hidden_states)
-        layer._run_qsa(
-            hidden_states,
-            positions,
-            None,
-            None,
-            None,
-            output,
-            gate=gate,
-            fused_projection=fused_projection,
-        )
+        if (
+            can_share_qsa_quant_input(hidden_states)
+            and fused_projection.dtype == torch.bfloat16
+            and fused_projection.is_contiguous()
+            and not getattr(layer, "is_mtp_qsa", False)
+        ):
+            layer._run_qsa(
+                hidden_states, positions, None, None, None, output, gate=gate, fused_projection=fused_projection
+            )
+        else:
+            # Merged weights cannot fall back to upstream's original QKV layout.
+            qkv, index_qk = fused_projection.split((layer.main_qkv_size, layer.index_qk_size), dim=-1)
+            index_query, index_key = layer.indexer.prepare_projected_qk(index_qk, positions)
+            layer._run_qsa(
+                hidden_states,
+                positions,
+                None,
+                None,
+                None,
+                output,
+                qkv=qkv,
+                gate=gate,
+                projected_index_query=index_query,
+                projected_index_key=index_key,
+            )
         return
     prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
     qkv, _ = layer.qkv_proj(prepared)

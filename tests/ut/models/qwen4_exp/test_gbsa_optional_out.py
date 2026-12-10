@@ -77,7 +77,8 @@ def test_gbsa_optional_output_abi(python_out, native_out):
 
 
 @pytest.mark.parametrize("python_out", [False, True])
-def test_union_gbsa_optional_output_abi(python_out):
+@pytest.mark.parametrize("native_out", [False, True])
+def test_union_gbsa_optional_output_abi(python_out, native_out):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa_union.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_run_union_gbsa"]
@@ -89,12 +90,19 @@ def test_union_gbsa_optional_output_abi(python_out):
         return torch.full_like(query, 7), None
 
     def modern(query, *args, out=None, **kwargs):
-        assert out is not None
-        calls.append("out")
-        return out.fill_(7), None
+        calls.append("out" if out is not None else "allocated")
+        return (out.fill_(7) if out is not None else torch.full_like(query, 7)), None
+
+    class TorchProxy:
+        ops = SimpleNamespace(
+            _C_ascend=SimpleNamespace(**({"npu_generic_block_sparse_attention_out": True} if native_out else {}))
+        )
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
 
     namespace = {
-        "torch": torch,
+        "torch": TorchProxy(),
         "ModuleType": object,
         "UNION_SIZE": 8,
         "BLOCK_Y": 4,
@@ -123,4 +131,4 @@ def test_union_gbsa_optional_output_abi(python_out):
     )
     assert result is output
     assert torch.equal(output, torch.full_like(output, 7))
-    assert calls == (["out"] if python_out else ["legacy"])
+    assert calls == (["out"] if python_out and native_out else ["allocated"] if python_out else ["legacy"])

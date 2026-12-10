@@ -156,7 +156,8 @@ def _run_union_gbsa(
     )
     # A native superset alone does not guarantee the Python wrapper accepts out.
     supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
-    output_args = {"out": output} if supports_out and output.is_contiguous() else {}
+    native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
+    output_args = {"out": output} if supports_out and native_out and output.is_contiguous() else {}
     result, _ = union_ops.generic_block_sparse_attention(
         query.contiguous(),
         key_cache,
