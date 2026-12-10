@@ -442,6 +442,8 @@ def _index_topk_sorted_postprocess_kernel(
     ROWS: tl.constexpr,
     TILE: tl.constexpr,
     SENTINEL: tl.constexpr,
+    INIT_BLOCKS: tl.constexpr,
+    LOCAL_BLOCKS: tl.constexpr,
 ):
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     head = tl.program_id(1)
@@ -452,11 +454,25 @@ def _index_topk_sorted_postprocess_kernel(
     kv_len = tl.maximum(seq_len - decode_query_len + offset + 1, 0)
     num_blocks = (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     mask = (rows[:, None] < total_q) & (cols[None, :] < TOPK)
+    read_cols = cols[None, :]
+    if INIT_BLOCKS or LOCAL_BLOCKS:
+        recent = tl.maximum(num_blocks - LOCAL_BLOCKS, 0)
+        initial_count = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
+        recent_count = tl.minimum(num_blocks - recent, TOPK - initial_count)
+        forced_count = initial_count + recent_count
+        read_cols = tl.maximum(cols[None, :] - forced_count[:, None], 0)
     raw = tl.load(
-        ti_in_ptr + head * stride_in_h + rows[:, None] * stride_in_q + cols[None, :] * stride_in_t,
+        ti_in_ptr + head * stride_in_h + rows[:, None] * stride_in_q + read_cols * stride_in_t,
         mask=mask,
         other=-1,
     ).to(tl.int32)
+    if INIT_BLOCKS or LOCAL_BLOCKS:
+        forced = tl.where(
+            cols[None, :] < initial_count[:, None],
+            cols[None, :],
+            recent[:, None] + cols[None, :] - initial_count[:, None],
+        )
+        raw = tl.where(cols[None, :] < forced_count[:, None], forced, raw)
     valid_slot = cols[None, :] < tl.minimum(TOPK, num_blocks[:, None])
     valid = valid_slot & (raw >= 0) & (raw < num_blocks[:, None])
     counts = tl.sum(valid.to(tl.int32), axis=1)
@@ -784,12 +800,15 @@ def minimax_m3_index_topk(
     return topk_idx
 
 
-def _decode_index_postprocess_sorted(
+def decode_index_postprocess_sorted(
     raw: torch.Tensor,
     seq_lens: torch.Tensor,
     indices: torch.Tensor,
     counts: torch.Tensor,
     decode_query_len: int,
+    *,
+    init_blocks: int = 0,
+    local_blocks: int = 0,
 ) -> None:
     """Order valid block IDs in one kernel, preserving output-buffer strides."""
     heads, tokens, topk = raw.shape
@@ -814,6 +833,8 @@ def _decode_index_postprocess_sorted(
         ROWS=rows,
         TILE=max(_SORTED_TOPK_TILE, triton.next_power_of_2(topk)),
         SENTINEL=float(FP32_INDEX_SENTINEL),
+        INIT_BLOCKS=init_blocks,
+        LOCAL_BLOCKS=local_blocks,
     )
 
 
@@ -939,7 +960,7 @@ def minimax_m3_index_decode(
         device=idx_q.device,
     )
     if sort_indices:
-        _decode_index_postprocess_sorted(topk_idx_raw, seq_lens, topk_idx, select_num_idx, decode_query_len)
+        decode_index_postprocess_sorted(topk_idx_raw, seq_lens, topk_idx, select_num_idx, decode_query_len)
         return topk_idx, select_num_idx
     _index_topk_postprocess_kernel[(batch, num_idx_heads)](
         topk_idx_raw,

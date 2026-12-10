@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 _PAGE_SIZE = 128
+# Bound each vector program to 256 contiguous slots.
 _SLOT_TILE = 256
 
 
@@ -24,8 +25,9 @@ def _remap_index_slots_kernel(
 def remap_index_slots(source: torch.Tensor, output: torch.Tensor, shards: int, rank: int) -> torch.Tensor:
     """Write owner-local slots into ``output``; preserve padding/nonowner ``-1``.
 
-    Both vectors are contiguous int32/int64 tensors on the same device. The
-    caller owns ``output`` so its address remains stable through graph replay.
+    The caller supplies equal-length, disjoint contiguous int32/int64 vectors
+    on one device. Source is read-only; the caller-owned output is updated
+    in place so its address remains stable through graph replay.
     """
     if source.numel():
         _remap_index_slots_kernel[(triton.cdiv(source.numel(), _SLOT_TILE),)](

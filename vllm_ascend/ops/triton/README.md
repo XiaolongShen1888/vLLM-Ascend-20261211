@@ -148,13 +148,9 @@ configuration rather than the runner input or sampling interface.
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
 | [mamba/state_ops.py](mamba/state_ops.py) | Model state/attention |
-| [msa/build_index_decode_metadata.py](msa/build_index_decode_metadata.py) | [Sharded Index K metadata](docs/build_index_decode_metadata.md) |
-| [msa/merge_index_candidates.py](msa/merge_index_candidates.py) | [Gathered Index K candidate merge](docs/merge_index_candidates.md) |
 | [msa/minimax_qknorm_rope_cache.py](msa/minimax_qknorm_rope_cache.py) | Model sparse attention |
 | [msa/msa_m3_index_postprocess.py](msa/msa_m3_index_postprocess.py) | Model sparse attention |
 | [msa/msa_m3_index_topk.py](msa/msa_m3_index_topk.py) | MiniMax-M3 A5 sparse-attention Triton fallback |
-| [msa/pack_native_index_candidates.py](msa/pack_native_index_candidates.py) | [Native IndexScore candidate packing](docs/pack_native_index_candidates.md) |
-| [msa/pack_scored_index_candidates.py](msa/pack_scored_index_candidates.py) | [Scored Index K candidate packing](docs/pack_scored_index_candidates.md) |
 | [msa/remap_index_slots.py](msa/remap_index_slots.py) | [Owner-local Index K slots](docs/remap_index_slots.md) |
 | [mul_add.py](mul_add.py) | Model/attention primitive or shared utility |
 | [muls_add.py](muls_add.py) | Model/attention primitive or shared utility |

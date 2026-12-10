@@ -69,8 +69,8 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
-from vllm_ascend.ops.triton.msa.build_index_decode_metadata import build_index_decode_metadata
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
+from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -314,6 +314,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         cache_config: CacheConfig | None = None,
         kv_cache_dtype: str = "auto",
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
+        local_blocks: int = 0,
     ) -> None:
         super().__init__()
         self.kv_cache = torch.tensor([])
@@ -322,6 +323,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.kv_cache_dtype = kv_cache_dtype
         self.prefix = prefix
         self.cache_config = cache_config
+        self.local_blocks = local_blocks
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -396,7 +398,8 @@ class AscendMiniMaxM3IndexerDecodeMetadata:
     cu_seqlens_q: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     start_loc: torch.Tensor | None = None
-    local_pages: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    local_seq_lens: torch.Tensor | None = None
+    local_page_limits: torch.Tensor | None = None
 
 
 @dataclass
@@ -448,7 +451,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             self.expanded_index_tables: dict[int, torch.Tensor] = {}
             self.pages_per_stripe = vllm_config.parallel_config.cp_kv_cache_interleave_size // self.block_size
             self.max_decode_reqs = vllm_config.scheduler_config.max_num_seqs
-            self.page_table_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+            self.history_seq_lens_buffer = torch.empty_like(self.context_len_buffer)
+            self.local_seq_lens_buffer = torch.empty_like(self.context_len_buffer)
+            self.local_page_limit_buffer = torch.zeros_like(self.context_len_buffer)
+            self.index_query_offsets = torch.arange(self.context_len_buffer.numel(), dtype=torch.int32, device=device)
+            self.local_blocks = vllm_config.compilation_config.static_forward_context[layer_names[0]].local_blocks
             self.index_slot_mapping = torch.empty_like(self.context_len_buffer, dtype=torch.int64)
         self.prefill_cu_seqlens_q_buffer = torch.empty_like(self.context_len_buffer)
         self.prefill_start_loc_buffer = (
@@ -474,20 +481,6 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         pages = self.expanded_index_tables[cols][:rows]
         torch.add(self.index_page_offsets, table.unsqueeze(-1), alpha=n, out=pages)
         return pages.flatten(1)
-
-    def _local_history_page_buffers(
-        self, table: torch.Tensor, seq_lens: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        rows, width = table.shape
-        if width not in self.page_table_buffers:
-            shape = (max(rows, self.max_decode_reqs), width)
-            self.page_table_buffers[width] = (
-                table.new_empty(shape),
-                table.new_empty(shape),
-                seq_lens.new_empty(shape[0]),
-            )
-        pages, logical, lengths = self.page_table_buffers[width]
-        return pages[:rows], logical[:rows], lengths[:rows]
 
     def build(
         self,
@@ -567,7 +560,8 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
 
         decode_metadata: AscendMiniMaxM3IndexerDecodeMetadata | None = None
         active_decodes = 0
-        fused_decode = False
+        if sharded:
+            self.local_page_limit_buffer.zero_()
         if num_decodes > 0:
             qsl_cpu = common_attn_metadata.query_start_loc_cpu
             query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
@@ -578,25 +572,34 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             decode_start_loc = None
             decode_table = block_table[:active_decodes]
             decode_seq_lens = seq_lens[:active_decodes]
-            local_pages = self._local_history_page_buffers(decode_table, decode_seq_lens) if sharded else None
-            fused_decode = sharded and active_decodes > 0
+            local_seq_lens = None
+            local_page_limits = None
             if _USE_ASCENDC_INDEX_SCORE_DECODE or sharded:
                 decode_context_lens = self.context_len_buffer[:active_decodes]
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
-                if not fused_decode:
-                    decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
-            if fused_decode:
-                build_index_decode_metadata(
-                    decode_table,
-                    decode_seq_lens,
-                    *local_pages,
-                    decode_context_lens,
-                    group_slots,
-                    slot_mapping,
-                    decode_query_len,
+                decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
+            if sharded and active_decodes > 0:
+                # FullAttentionManager owns a valid logical prefix. Native TopK
+                # reads it directly; the final page is restored as a recent page.
+                history = self.history_seq_lens_buffer[:active_decodes]
+                torch.sub(decode_seq_lens, 1, out=history)
+                history.clamp_min_(0).div_(self.block_size, rounding_mode="floor").mul_(self.block_size)
+                local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
+                build_local_key_lengths(
+                    history, local_seq_lens, self.index_page_shards, self.index_page_rank, self.block_size
+                )
+                tokens = active_decodes * decode_query_len
+                local_page_limits = self.local_page_limit_buffer[:tokens]
+                offset = self.index_query_offsets[:tokens] % decode_query_len
+                visible = (
+                    decode_context_lens.repeat_interleave(decode_query_len) + offset + self.block_size
+                ).clamp_min(0)
+                recent = (visible // self.block_size - self.local_blocks).clamp_min(0)
+                torch.div(
+                    recent + self.index_page_shards - 1 - self.index_page_rank,
                     self.index_page_shards,
-                    self.index_page_rank,
-                    self.pages_per_stripe,
+                    rounding_mode="floor",
+                    out=local_page_limits,
                 )
             if _USE_ASCENDC_INDEX_SCORE_DECODE:
                 assert self.decode_start_loc_buffer is not None
@@ -616,10 +619,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 cu_seqlens_q=decode_cu_seqlens_q,
                 context_lens=decode_context_lens,
                 start_loc=decode_start_loc,
-                local_pages=local_pages,
+                local_seq_lens=local_seq_lens,
+                local_page_limits=local_page_limits,
             )
 
-        if sharded and not fused_decode:
+        if sharded:
             remap_index_slots(group_slots, slot_mapping, self.index_page_shards, self.index_page_rank)
         return AscendMiniMaxM3IndexerMetadata(
             seq_lens=seq_lens,
@@ -670,6 +674,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
             cache_config=cache_config,
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_torch_dtype=kv_cache_torch_dtype,
+            local_blocks=local_blocks,
         )
 
     def forward(
@@ -699,18 +704,19 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
             d = index_md.decode
             assert d is not None
             decode_iq = iq[:num_decode_tokens]
-            if d.local_pages is not None:
+            if d.local_seq_lens is not None:
                 decode_topk, decode_select_num_idx = minimax_m3_index_decode_sharded(
                     decode_iq,
                     kv,
-                    *d.local_pages,
+                    d.block_table,
+                    d.local_seq_lens,
                     d.cu_seqlens_q,
-                    d.context_lens,
+                    d.seq_lens,
                     d.decode_query_len,
                     topk=self.topk_blocks,
                     init_blocks=self.init_blocks,
                     local_blocks=self.local_blocks,
-                    index_block_table=d.block_table,
+                    local_page_limits=d.local_page_limits,
                     local_start_loc=d.start_loc,
                 )
             elif _USE_ASCENDC_INDEX_SCORE_DECODE:

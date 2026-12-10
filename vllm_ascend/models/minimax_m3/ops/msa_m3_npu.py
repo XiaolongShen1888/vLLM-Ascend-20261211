@@ -13,10 +13,9 @@ import torch_npu
 from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.msa.merge_index_candidates import merge_index_candidates
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
-from vllm_ascend.ops.triton.msa.pack_native_index_candidates import pack_native_index_candidates
-from vllm_ascend.ops.triton.msa.pack_scored_index_candidates import pack_scored_index_candidates
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import decode_index_postprocess_sorted
+from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
 from vllm_ascend.utils import enable_custom_op
 
 # Existing mode for A5 FP8 KV-gather-Q prefill.
@@ -695,77 +694,52 @@ def minimax_m3_index_decode_sharded(
     idx_q: torch.Tensor,
     kv: torch.Tensor | tuple[torch.Tensor],
     local_table: torch.Tensor,
-    logical_ids: torch.Tensor,
     local_seq_lens: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
-    context_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
     decode_query_len: int,
     *,
     topk: int,
     init_blocks: int,
     local_blocks: int,
-    index_block_table: torch.Tensor,
+    local_page_limits: torch.Tensor,
     local_start_loc: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select owner-local candidates, then merge them on the destination head rank."""
-    from vllm_ascend.models.minimax_m3.msa_m3 import _CANN_INDEX_SCORE_AVAILABLE, minimax_m3_index_score
-
+    """Exchange native local TopK, then restore MSA pages on the head owner."""
     group = get_tp_group()
-    candidates = None
-    forced_at_merge = (init_blocks, local_blocks)
-    # The native compact table excludes the final page. It can omit that
-    # page only when it is forced and no future history can displace TopK.
-    if (
-        _CANN_INDEX_SCORE_AVAILABLE
-        and local_blocks >= 1
-        and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
-        and _can_use_index_score_topk_fusion(topk)
-    ):
-        if local_start_loc is None:
-            local_start_loc = torch.zeros_like(local_seq_lens)
-        columns, values = _minimax_m3_index_score_topk(
-            idx_q,
-            kv,
-            local_table,
-            cu_seqlens_q,
-            local_seq_lens,
-            local_start_loc,
-            None,
-            topk=topk,
-            return_values=True,
-        )
-        if values is not None:
-            candidates = pack_native_index_candidates(
-                columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
-            )
-
-    if candidates is None:
-        # Give each query its own causal end on this rank. This also scores
-        # an unforced partial page and DSpark queries straddling a page.
-        block = _MSA_INDEX_BLOCK_SIZE
-        q = torch.arange(idx_q.shape[0] + 1, dtype=torch.int32, device=idx_q.device)
-        visible = (context_lens.repeat_interleave(decode_query_len) + q[:-1] % decode_query_len + 1).clamp_min(0)
-        stripe = block * group.world_size
-        local_lens = visible // stripe * block + (visible % stripe - group.rank_in_group * block).clamp(0, block)
-        table = index_block_table.repeat_interleave(decode_query_len, dim=0)
-        physical = table.clamp_min(0)
-        if _CANN_INDEX_SCORE_AVAILABLE:
-            scores = _minimax_m3_index_score(idx_q, kv, physical, q, local_lens, torch.zeros_like(local_lens), None)
-        else:
-            scores = minimax_m3_index_score(
-                idx_q, kv, physical, q, local_lens, local_lens - 1, 1, table.shape[1] * block, idx_q.shape[1]
-            )
-        candidates = pack_scored_index_candidates(
-            scores, table, visible, group.world_size, group.rank_in_group, topk, init_blocks, local_blocks
-        )
-        # Forced scores are already in the candidate payload, including when
-        # the initial and recent pages compete for fewer than their total K.
-        forced_at_merge = (0, 0)
-
-    gathered = group.all_gather(candidates, dim=0)
-    return merge_index_candidates(
-        gathered, context_lens, decode_query_len, group.world_size, group.rank_in_group, *forced_at_merge
+    if local_start_loc is None:
+        local_start_loc = torch.zeros_like(local_seq_lens)
+    columns, values = _minimax_m3_index_score_topk(
+        idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
     )
+    if values is None:
+        raise ValueError("Indexer CP requires MsaIndexScore return_choice=2 local indices and FP32 scores")
+
+    heads, tokens, _ = columns.shape
+    local_ids = torch.where(columns < local_page_limits[None, :, None], columns, -1)
+    if init_blocks:
+        local_ids.masked_fill_(local_ids * group.world_size + group.rank_in_group < init_blocks, -1)
+    packed = pack_local_candidates(
+        local_ids.reshape(heads * tokens, 1, topk),
+        values.reshape(heads * tokens, 1, topk),
+        group.world_size,
+        group.rank_in_group,
+        1,
+    )
+    gathered = group.all_gather(packed, dim=0)
+    first_head = group.rank_in_group * heads // group.world_size
+    end_head = (group.rank_in_group + 1) * heads // group.world_size
+    local_heads = end_head - first_head
+    owned = gathered.view(group.world_size, heads, tokens, topk, 2)[:, first_head:end_head].contiguous()
+    winners = merge_packed_candidates(
+        owned.view(group.world_size * local_heads * tokens, topk, 2), local_heads * tokens, group.world_size, topk
+    ).view(local_heads, tokens, topk)
+    indices = torch.empty_like(winners, dtype=torch.int32)
+    counts = torch.empty(winners.shape[:-1], dtype=torch.int32, device=winners.device)
+    decode_index_postprocess_sorted(
+        winners, seq_lens, indices, counts, decode_query_len, init_blocks=init_blocks, local_blocks=local_blocks
+    )
+    return indices, counts
 
 
 @torch.no_grad()

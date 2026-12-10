@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 import os
 from datetime import timedelta
 from importlib import import_module
@@ -16,130 +17,35 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
-from vllm_ascend.ops.triton.msa.build_index_decode_metadata import build_index_decode_metadata
-from vllm_ascend.ops.triton.msa.merge_index_candidates import merge_index_candidates
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
-from vllm_ascend.ops.triton.msa.pack_native_index_candidates import pack_native_index_candidates
-from vllm_ascend.ops.triton.msa.pack_scored_index_candidates import pack_scored_index_candidates
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
+from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, merge_packed_candidates
 
 
-@pytest.mark.parametrize(
-    "width,stride,query_len,n,stripe", [(0, 2, 8, 1, 1), (17, 2, 1, 2, 2), (1032, 1, 8, 1, 1), (4099, 2, 8, 2, 1)]
-)
-@pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
-@torch.inference_mode()
-def test_fused_index_decode_metadata_matches_torch_on_replay(width, stride, query_len, shards, rank, stripe, n):
-    page_size = 128
-    lengths = torch.tensor([0, 1, 128, 129, width * n * shards * page_size + 1, 131080], dtype=torch.int32)
-    if stride == 1:
-        lengths = lengths[1:]  # Five requests per DP at C20.
-    rows = len(lengths)
-    rng = torch.Generator().manual_seed(318)
-    table = torch.randint(-5, 9000, (rows, width), dtype=torch.int32, generator=rng)
-    table[-2] = shards * torch.arange(width) + rank
-    device_table = torch.empty((rows, width * stride), device="npu", dtype=table.dtype)[:, ::stride]
-    device_lengths = torch.empty(rows * stride, device="npu", dtype=lengths.dtype)[::stride]
-    builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
-    builder.max_decode_reqs = rows
-    builder.index_page_offsets = torch.arange(n, dtype=table.dtype, device="npu")
-    builder.expanded_index_tables = {}
-    pages, logical = (torch.empty((rows, width * n), device="npu", dtype=table.dtype) for _ in range(2))
-    local_lengths = torch.empty_like(device_lengths)
-    contexts = torch.empty_like(local_lengths)
-    # Decode slots followed by a long Prefill suffix and graph padding. The
-    # slot grid must cover the whole batch independently of the Decode rows.
-    span = page_size * shards * n
-    positions = torch.arange(rows * query_len + 517)
-    slots = (positions // span + 7) * span + positions % span
-    slots[::37] = -1
-    slots = torch.cat((slots, torch.full((257,), -1))).to(torch.int64 if stride == 2 else torch.int32)
-    device_slots = slots.npu()
-    local_slots = torch.empty_like(device_slots, dtype=torch.int64)
-
-    def build():
-        local_table = builder._local_index_block_table(device_table)
-        build_index_decode_metadata(
-            local_table,
-            device_lengths,
-            pages,
-            logical,
-            local_lengths,
-            contexts,
-            device_slots,
-            local_slots,
-            query_len,
-            shards,
-            rank,
-            stripe,
-        )
-        return local_table
-
-    def check():
-        # Enumerate global history pages and native blocks, independently of
-        # the production compaction and slot-remapping implementations.
-        expected_pages = torch.zeros((rows, width * n), dtype=table.dtype)
-        expected_logical = torch.full_like(expected_pages, -1)
-        expected_lengths = torch.zeros_like(lengths)
-        for row, length in enumerate(lengths.tolist()):
-            owned = []
-            for page in range(max(0, length - 1) // page_size):
-                if page // stripe % shards != rank:
-                    continue
-                column = page // (shards * stripe) * stripe + page % stripe
-                block, offset = divmod(column, n)
-                if block < width and table[row, block] >= 0:
-                    owned.append((int(table[row, block]) * n + offset, page))
-            if owned:
-                selected = torch.tensor(owned, dtype=table.dtype)
-                expected_pages[row, : len(owned)] = selected[:, 0]
-                expected_logical[row, : len(owned)] = selected[:, 1]
-            expected_lengths[row] = len(owned) * page_size
-        expected_slots = torch.full_like(slots, -1, dtype=torch.int64)
-        block, offset = slots.long() // span, slots.long() % span
-        owned = (slots >= 0) & (offset // page_size % shards == rank)
-        expected_slots[owned] = (
-            block[owned] * n * page_size + offset[owned] // (page_size * shards) * page_size + offset[owned] % page_size
-        )
-        for actual, expected in (
-            (pages, expected_pages),
-            (logical, expected_logical),
-            (local_lengths, expected_lengths),
-            (contexts, lengths - query_len),
-            (local_slots, expected_slots),
-        ):
-            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-
-    device_table.copy_(table)
-    device_lengths.copy_(lengths)
-    local_table = build()
-    check()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        build()
-    buffers = (
-        device_table,
-        local_table,
-        device_lengths,
-        device_slots,
-        pages,
-        logical,
-        local_lengths,
-        contexts,
-        local_slots,
-    )
-    pointers = [buf.data_ptr() for buf in buffers]
-    for length in (129, width * n * shards * page_size + 1):
-        lengths.fill_(length)
-        table.copy_(table.flip([1]) + 1)
-        slots.copy_(torch.where(slots >= 0, slots + page_size, slots))
-        device_slots.copy_(slots)
-        device_table.copy_(table)
-        device_lengths.copy_(lengths)
-        graph.replay()
-        check()
-        assert [buf.data_ptr() for buf in buffers] == pointers
-        assert builder._local_index_block_table(device_table).data_ptr() == local_table.data_ptr()
+@pytest.mark.parametrize("topk,rows", [(16, 48), (2048, 2)])
+@pytest.mark.parametrize("owner", [None, 2])
+def test_shared_index_merge_matches_torch(topk, rows, owner):
+    world = 4
+    scores = torch.randn(world, rows, topk, generator=torch.Generator().manual_seed(219))
+    ids = (torch.arange(topk)[None, None] * world + torch.arange(world)[:, None, None]).expand_as(scores).int().clone()
+    scores[:, 0] = 0  # Exact ties use the smaller global ID.
+    scores[0, 1, :3] = torch.tensor([float("nan"), float("inf"), -float("inf")])
+    ids[-1, 1, :3] = -1
+    packed = torch.stack((ids, scores.view(torch.int32)), dim=-1).view(world * rows, topk, 2).npu()
+    actual = merge_packed_candidates(packed, rows, world, topk, local_rank=owner)
+    expected = torch.full((rows, 1, topk), -1, dtype=torch.int32)
+    for row in range(rows):
+        choices = sorted(
+            (-float(scores[r, row, k]), int(ids[r, row, k]))
+            for r in range(world)
+            for k in range(topk)
+            if ids[r, row, k] >= 0 and torch.isfinite(scores[r, row, k])
+        )[:topk]
+        selected = [value for _, value in choices]
+        if owner is not None:
+            selected = [value // world for value in selected if value % world == owner]
+        expected[row, 0, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
@@ -219,22 +125,22 @@ def test_sharded_native_topk_matches_global_history(monkeypatch):
     topk = 16
     if not msa_m3_npu._can_use_index_score_topk_fusion(topk):
         pytest.skip("Installed MsaIndexScore does not expose fused TopK")
-    width, heads, query_len, init, local = 64, 4, 8, 2, 4
+    width, heads, query_len, init, local = 64, 4, 8, 0, 1
     context = torch.tensor([-query_len, 126, 20 * 128 - 3, 60 * 128 - 3], dtype=torch.int32)
     tokens = len(context) * query_len
     ids = torch.full((len(context), width), -1, dtype=torch.int32)
     table = torch.zeros_like(ids)
     lengths = torch.zeros_like(context)
     for row, length in enumerate(context.tolist()):
-        owned = [j for j in range(max(0, (length + query_len - 1) // 128)) if j % 3 != 2]
+        owned = [j for j in range(max(0, (length + query_len - 1) // 128))]
         ids[row, : len(owned)] = torch.tensor(owned, dtype=torch.int32)
         table[row, : len(owned)] = (7 * ids[row, : len(owned)] + 3) % width
         lengths[row] = 128 * len(owned)
-    signs = [1, 0, -1, 1]
+    signs = [1, -1, -1, 1]
     query = torch.zeros((tokens, heads, 128), dtype=torch.bfloat16)
     query[:, :, 0] = torch.tensor(signs)
-    # The largest raw scores belong to forced blocks; head 1 ties every page.
-    scores = [12 if j < init or 55 <= j < 60 else j % 4 - 3 for j in range(width)]
+    # Unique page scores give a dense-history oracle; TP cases cover ties.
+    scores = list(range(width))
     kv = torch.zeros((width, 128, 128), dtype=torch.bfloat16)
     for j, score in enumerate(scores):
         kv[(7 * j + 3) % width, :, 0] = score
@@ -246,15 +152,17 @@ def test_sharded_native_topk_matches_global_history(monkeypatch):
         query.npu(),
         kv.npu(),
         table.npu(),
-        ids.npu(),
         lengths.npu(),
         (torch.arange(len(context) + 1, dtype=torch.int32) * query_len).npu(),
-        context.npu(),
+        (context + query_len).npu(),
         query_len,
         topk=topk,
         init_blocks=init,
         local_blocks=local,
-        index_block_table=table.npu(),
+        local_page_limits=((context.repeat_interleave(query_len) + torch.arange(tokens) % query_len + 128) // 128 - 1)
+        .clamp_min(0)
+        .int()
+        .npu(),
     )
     native.assert_called_once()
     indices, counts = indices.cpu(), counts.cpu()
@@ -271,168 +179,211 @@ def test_sharded_native_topk_matches_global_history(monkeypatch):
             assert indices[head, token].tolist() == expected + [-1] * (topk - len(expected))
 
 
-def _candidate_reference(scores, table, contexts, query_len, topk, init, local):
-    """Global score-desc/ID-asc oracle, independent of production ranking."""
-    heads, tokens, width = scores.shape
-    output = torch.full((heads, tokens, topk), -1, dtype=torch.int32)
-    counts = torch.zeros((heads, tokens), dtype=torch.int32)
-    for head in range(heads):
-        for token in range(tokens):
-            request, offset = divmod(token, query_len)
-            visible = min(width, max(0, (int(contexts[request]) + offset + 128) // 128))
-            ranked = []
-            for page in range(visible):
-                if table[request, page] < 0:
-                    continue
-                value = float(scores[head, token, page])
-                if page < init:
-                    value = 1e30
-                if page >= visible - local and local:
-                    value = 1e29
-                ranked.append((-value, page))
-            selected = sorted(page for _, page in sorted(ranked)[:topk])
-            counts[head, token] = len(selected)
-            output[head, token, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
-    return output, counts
-
-
-def _device_input(value, strided):
-    if not strided:
-        return value.npu()
-    output = torch.empty((*value.shape[:-1], value.shape[-1] * 2), dtype=value.dtype, device="npu")[..., ::2]
-    output.copy_(value)
-    return output
-
-
-def _owner_operands(scores, table, contexts, query_len, world, rank, topk, init, local, native, strided=False):
-    """Prepare independent per-owner input data for either public packing entry."""
-    local_scores = scores[..., rank::world].contiguous()
-    owned = torch.arange(scores.shape[-1], dtype=torch.int32)[rank::world].expand(len(contexts), -1).clone()
-    local_table = table[:, rank::world]
-    visible = (contexts.repeat_interleave(query_len) + torch.arange(scores.shape[1]) % query_len + 1).clamp_min(0)
-    if native:
-        owned[local_table < 0] = -1
-        mapping = owned.repeat_interleave(query_len, dim=0)
-        valid = (mapping >= 0) & (mapping < (visible[:, None] + 127) // 128)
-        raw = local_scores.masked_fill(~valid[None], -torch.inf)
-        chosen = raw.argsort(dim=-1, descending=True, stable=True)[..., :topk]
-        values = raw.gather(-1, chosen)
-        chosen = torch.where(valid[None].expand_as(raw).gather(-1, chosen), chosen, -1)
-        pad = topk - chosen.shape[-1]
-        columns = torch.nn.functional.pad(chosen, (0, pad), value=-1).int()
-        values = torch.nn.functional.pad(values, (0, pad), value=-torch.inf)
-        return pack_native_index_candidates, (
-            *[_device_input(t, strided) for t in (columns, values, owned, contexts)],
-            query_len,
-            init,
-            local,
-        )
-    if strided:
-        local_scores = torch.nn.functional.pad(local_scores, (0, 3), value=1e9)
-    inputs = [_device_input(t, strided) for t in (local_scores, local_table.repeat_interleave(query_len, 0), visible)]
-    return pack_scored_index_candidates, (*inputs, world, rank, topk, init, local)
-
-
-@pytest.mark.parametrize(
-    "world,width,query_len,init,local",
-    [
-        (2, 0, 8, 0, 0),
-        (2, 263, 8, 2, 4),
-        (4, 263, 8, 2, 4),
-        (4, 17, 8, 14, 4),
-        (2, 2051, 8, 0, 0),
-    ],
-)
-@pytest.mark.parametrize("native", [False, True])
-def test_candidate_operators_match_global_torch_and_replay(world, width, query_len, init, local, native):
-    heads, topk = 4, 16
-    contexts = torch.tensor([-query_len, 126, world * width * 128 - query_len], dtype=torch.int32)
-    tokens, pages = len(contexts) * query_len, world * width
-    scores = (torch.arange(heads * tokens * pages).remainder(7) - 3).view(heads, tokens, pages).float()
-    if world == 2:
-        scores.mul_(torch.finfo(torch.float32).eps).add_(1)  # Adjacent FP32 values must keep their exact order.
-    table = torch.ones((len(contexts), pages), dtype=torch.int32)
-    if pages > init + local + 6:
-        table[:, init + 5] = -1
-    expected, expected_counts = _candidate_reference(scores, table, contexts, query_len, topk, init, local)
-    strided = world == 2
-    operands = [
-        _owner_operands(scores, table, contexts, query_len, world, rank, topk, init, local, native, strided)
-        for rank in range(world)
-    ]
-    device_contexts = _device_input(contexts, strided)
-    forcing = (init, local) if native else (0, 0)
-
-    def run():
-        payload = _device_input(torch.cat([op(*args) for op, args in operands]), strided)
-        return payload, [
-            merge_index_candidates(payload, device_contexts, query_len, world, rank, *forcing) for rank in range(world)
-        ]
-
-    payload, outputs = run()
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        payload, outputs = run()
-    buffers = [
-        payload,
-        device_contexts,
-        *[t for pair in outputs for t in pair],
-        *[t for _, args in operands for t in args if isinstance(t, torch.Tensor)],
-    ]
-    pointers = [t.data_ptr() for t in buffers]
-    for step in range(2):
-        if step:
-            scores.neg_()
-            contexts[-1] -= 128
-            expected, expected_counts = _candidate_reference(scores, table, contexts, query_len, topk, init, local)
-            for rank, (_, args) in enumerate(operands):
-                _, updated = _owner_operands(
-                    scores, table, contexts, query_len, world, rank, topk, init, local, native, strided
-                )
-                for old, new in zip(args, updated):
-                    if isinstance(old, torch.Tensor):
-                        old.copy_(new)
-            device_contexts.copy_(contexts)
-        graph.replay()
-        assert pointers == [t.data_ptr() for t in buffers]
-        for rank, (output, counts) in enumerate(outputs):
-            start = rank * heads // world
-            local_heads = max(1, (rank + 1) * heads // world - start)
-            torch.testing.assert_close(output.cpu(), expected[start : start + local_heads], rtol=0, atol=0)
-            torch.testing.assert_close(counts.cpu(), expected_counts[start : start + local_heads], rtol=0, atol=0)
-
-
-@pytest.mark.skipif("WORLD_SIZE" not in os.environ, reason="Run with torchrun on TP2/TP4 NPUs")
-def test_index_candidates_real_tp_allgather():
+@pytest.fixture(scope="module")
+def native_tp_group():
+    """Keep one HCCL communicator across the native layout/replay cases."""
     world, rank = int(os.environ["WORLD_SIZE"]), int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     torch.distributed.init_process_group("hccl", timeout=timedelta(minutes=5))
+    yield world, rank
+    torch.npu.synchronize()
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("pages_per_block", [1, 2])
+def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group):
+    """Real CANN/HCCL, independent page oracle, and two live graph buffers."""
+    world, rank = native_tp_group
+    page, heads, topk, requests = 128, 4, 16, 4
+    manager_width = (72 + world * pages_per_block - 1) // (world * pages_per_block)
+    width = manager_width * pages_per_block
+
+    def gather(tensor, dim):
+        output = torch.empty((world * tensor.shape[0], *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device)
+        torch.distributed.all_gather_into_tensor(output, tensor.contiguous())
+        return output
+
+    group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=gather)
+    monkeypatch.setattr(msa_m3_npu, "get_tp_group", lambda: group)
+    native_topk = msa_m3_npu._minimax_m3_index_score_topk
+    current_trace = [None]
+
+    def record_native(*args, **kwargs):
+        output = native_topk(*args, **kwargs)
+        current_trace[0]["columns"], current_trace[0]["values"] = output
+        return output
+
+    monkeypatch.setattr(msa_m3_npu, "_minimax_m3_index_score_topk", record_native)
+
+    def make_state(query_len):
+        seqs = torch.tensor([0, 128, 129, 68 * page + 5], dtype=torch.int32)
+        manager_ids = torch.arange(1, requests * manager_width + 1, dtype=torch.int32).view(requests, -1).flip(-1)
+        manager_ids[0] = -1
+        builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
+        builder.index_page_offsets = torch.arange(pages_per_block, dtype=torch.int32, device="npu")
+        builder.expanded_index_tables = {}
+        builder.max_decode_reqs = requests
+        manager, seq = manager_ids.npu(), seqs.npu()
+        local_lens = torch.empty(requests, dtype=torch.int32, device="npu")
+        limits = torch.empty(requests * query_len, dtype=torch.int32, device="npu")
+        query = torch.zeros((requests * query_len, heads, page), dtype=torch.bfloat16, device="npu")
+        cache = torch.empty(
+            ((requests * manager_width + 1) * pages_per_block, page, page), dtype=query.dtype, device="npu"
+        )
+        starts = torch.arange(requests + 1, dtype=torch.int32, device="npu") * query_len
+        signs = torch.tensor([1, 0, -1, 1], dtype=query.dtype)
+        trace, meta = {}, {}
+
+        def update(step):
+            current = seqs.clone()
+            current[-1] -= step * page
+            ids = manager_ids.flip(-1) if step else manager_ids
+            manager.copy_(ids)
+            seq.copy_(current)
+            sign = signs if step == 0 else -signs
+            meta.update(seqs=current, signs=sign)
+            query.zero_()
+            query[:, :, 0].copy_(sign.npu())
+            data = torch.full(cache.shape, 1000, dtype=query.dtype)
+            for request, length in enumerate(current.tolist()):
+                history = max(length - 1, 0) // page
+                for column in range(width):
+                    global_page = column * world + rank
+                    if global_page < history:
+                        physical = (
+                            int(ids[request, column // pages_per_block]) * pages_per_block + column % pages_per_block
+                        )
+                        data[physical, :, 0] = global_page
+                        data[physical, :, 1:] = 0
+            cache.copy_(data)
+            expected = torch.full((heads // world, requests * query_len, topk), -1, dtype=torch.int32)
+            counts = torch.zeros(expected.shape[:-1], dtype=torch.int32)
+            for head in range(heads // world):
+                full_head = rank * heads // world + head
+                for token in range(requests * query_len):
+                    request, offset = divmod(token, query_len)
+                    visible = max(0, (int(current[request]) - query_len + offset + page) // page)
+                    forced = [visible - 1] if visible else []
+                    ordinary = sorted(range(max(visible - 1, 0)), key=lambda p: (-float(sign[full_head]) * p, p))
+                    selected = sorted(forced + ordinary[: topk - len(forced)])
+                    expected[head, token, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
+                    counts[head, token] = len(selected)
+            limits.copy_(
+                torch.tensor(
+                    [
+                        sum(
+                            p % world == rank
+                            for p in range(
+                                max(
+                                    0,
+                                    (int(current[token // query_len]) - query_len + token % query_len + page) // page
+                                    - 1,
+                                )
+                            )
+                        )
+                        for token in range(requests * query_len)
+                    ],
+                    dtype=torch.int32,
+                ).npu()
+            )
+            return expected, counts
+
+        def run():
+            current_trace[0] = trace
+            table = builder._local_index_block_table(manager)
+            history = (seq - 1).clamp_min(0) // page * page
+            build_local_key_lengths(history, local_lens, world, rank, page)
+            return msa_m3_npu.minimax_m3_index_decode_sharded(
+                query,
+                cache,
+                table,
+                local_lens,
+                starts,
+                seq,
+                query_len,
+                topk=topk,
+                init_blocks=0,
+                local_blocks=1,
+                local_page_limits=limits,
+            )
+
+        def check(output, dense_expected, expected_counts):
+            # Treat the native producer's tie boundary as an input contract;
+            # independently rank its actual candidates by FP32 score/global ID.
+            columns = gather(trace["columns"], 0).cpu().view(world, heads, requests * query_len, topk)
+            values = gather(trace["values"], 0).cpu().view_as(columns)
+            expected = torch.full_like(dense_expected, -1)
+            for local_head in range(heads // world):
+                head = rank * heads // world + local_head
+                for token in range(requests * query_len):
+                    request, offset = divmod(token, query_len)
+                    end = int(meta["seqs"][request])
+                    visible = max(0, (end - query_len + offset + page) // page)
+                    history = max(end - 1, 0) // page
+                    candidates = []
+                    for owner in range(world):
+                        owned = history // world + (history % world > owner)
+                        for col, score in zip(
+                            columns[owner, head, token].tolist(), values[owner, head, token].tolist()
+                        ):
+                            logical_page = col * world + owner
+                            if 0 <= col < owned and logical_page < visible - 1 and math.isfinite(score):
+                                candidates.append((-score, logical_page))
+                    assert len({p for _, p in candidates}) == len(candidates)
+                    forced = [visible - 1] if visible else []
+                    selected = sorted(forced + [p for _, p in sorted(candidates)[: topk - len(forced)]])
+                    expected[local_head, token, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
+            actual = output[0].cpu()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(output[1].cpu(), expected_counts, rtol=0, atol=0)
+            # Non-tied dot products also have a unique dense-history oracle.
+            for head in range(heads // world):
+                if meta["signs"][rank * heads // world + head] != 0:
+                    torch.testing.assert_close(actual[head], dense_expected[head], rtol=0, atol=0)
+
+        expected, expected_counts = update(0)
+        eager = run()
+        check(eager, expected, expected_counts)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            output = run()
+        physical_table = builder._local_index_block_table(manager)
+        if pages_per_block == 1:
+            assert physical_table.data_ptr() == manager.data_ptr()
+        buffers = [
+            manager,
+            seq,
+            physical_table,
+            local_lens,
+            limits,
+            starts,
+            query,
+            cache,
+            trace["columns"],
+            trace["values"],
+            *output,
+        ]
+        pointers = [tensor.data_ptr() for tensor in buffers]
+        return SimpleNamespace(
+            run=run, update=update, check=check, graph=graph, output=output, buffers=buffers, pointers=pointers
+        )
+
     try:
-        heads, query_len, topk, pages = 4, 8, 16, 64
-        contexts = torch.tensor([pages * 128 - query_len], dtype=torch.int32)
-        patterns = torch.stack(
-            (torch.zeros(pages), torch.arange(pages), -torch.arange(pages), torch.arange(pages) % 3)
-        ).float()
-        scores = patterns[:, None].expand(heads, query_len, pages).contiguous()
-        table = torch.ones((1, pages), dtype=torch.int32)
-        for init, local in ((0, 1), (14, 4)):
-            expected, counts = _candidate_reference(scores, table, contexts, query_len, topk, init, local)
-            for native in (False, True):
-                op, args = _owner_operands(scores, table, contexts, query_len, world, rank, topk, init, local, native)
-                payload = op(*args)
-                gathered = [torch.empty_like(payload) for _ in range(world)]
-                torch.distributed.all_gather(gathered, payload)
-                output, actual_counts = merge_index_candidates(
-                    torch.cat(gathered), contexts.npu(), query_len, world, rank, *((init, local) if native else (0, 0))
-                )
-                start, size = rank * heads // world, max(1, heads // world)
-                torch.testing.assert_close(output.cpu(), expected[start : start + size], rtol=0, atol=0)
-                torch.testing.assert_close(actual_counts.cpu(), counts[start : start + size], rtol=0, atol=0)
-                assert all(len(set(row.tolist())) == topk for row in output.cpu().flatten(0, 1))
+        # Independent query layouts emulate target verification and draft steps.
+        states = [make_state(8), make_state(1)]
+        assert set(states[0].pointers).isdisjoint(states[1].pointers)
+        for step in range(3):
+            for state in states:
+                expected, counts = state.update(step)
+                state.graph.replay()
+                state.check(state.output, expected, counts)
+                assert [tensor.data_ptr() for tensor in state.buffers] == state.pointers
+        for state in states:
+            state.graph.reset()
         torch.distributed.barrier()
     finally:
-        torch.distributed.destroy_process_group()
+        torch.npu.synchronize()
 
 
 @pytest.mark.skipif(

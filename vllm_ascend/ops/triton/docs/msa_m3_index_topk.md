@@ -3,10 +3,11 @@
 ## Description
 
 - **Implementation**: `vllm_ascend/ops/triton/msa/msa_m3_index_topk.py`.
-- **Function**: `_decode_index_postprocess_sorted`, used by
+- **Function**: `decode_index_postprocess_sorted`, used by
   `minimax_m3_index_decode(sort_indices=True)`, fuses valid-ID filtering,
   counts, ascending logical-ID ordering and int32 output into one Triton launch.
-  This is the A5 Triton indexer fallback; the current model default is CANN.
+  The CANN Indexer CP path also reuses this entry after shared candidate
+  merging. Optional initial/recent pages are restored inside this kernel.
 - **Formula**: For row `q`, request `b=q//Q` and offset `o=q%Q`,
   `V=ceil(max(seq_lens[b]-Q+o+1,0)/128)`. A slot is valid if
   `slot < min(K,V)` and `0 <= raw_id < V`. Output contains those IDs ascending,
@@ -15,13 +16,14 @@
   row; count valid IDs; sort FP32 keys using the shared `FP32_INDEX_SENTINEL`;
   restore invalid entries and store through the supplied output strides.
   TopK=16 processes four rows together; other widths use one row per program.
-- **Supported modes**: Ascend A5 (950PR/950DT), subject to installed Triton and
-  CANN support. A2/A3 model dispatch for this A5 indexer: N/A. Single-card
-  correctness/performance can run independently of a multi-node deployment.
+- **Supported modes**: the existing Triton indexer dispatch and TopK16 CANN
+  Indexer CP postprocessing use the same implementation without device-name
+  selection. Availability depends on the installed Triton/CANN toolchain;
+  scoring-backend selection on the default OFF path is unchanged.
 
 ## Parameters
 
-All helper parameters are required. The public producer additionally owns
+The first five helper parameters are required. The public producer additionally owns
 index-score computation, TopK selection, max context and optional output.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -31,12 +33,13 @@ index-score computation, TopK selection, max context and optional output.
 | `indices` | Output | Caller-owned sorted IDs `[H,B*Q,K]` | int32 | ND, supplied strides retained |
 | `counts` | Output | Caller-owned valid counts `[H,B*Q]` | int32 | ND, supplied strides retained |
 | `decode_query_len` | Attribute | Positive uniform query width `Q` | int | Scalar |
+| `init_blocks`, `local_blocks` | Optional attributes | Restore initial/recent pages before sorting; both default to zero | int | Scalar |
 
 ## Constraints
 
 - Do not confuse `seq_lens` (includes queries) with the shared CANN helper's
   `context_lens` (before queries). All buffers share the same NPU; the helper
-  is internal and relies on the public producer's input/shape contracts.
+  relies on its producers' input/shape contracts.
 - Raw IDs and sequence values are read-only. Internal contiguous copies do
   not modify input dtype, data pointer or strides. Only `indices` and `counts`
   are written; they must not overlap read-only inputs. Public `out` keeps its
@@ -48,7 +51,11 @@ index-score computation, TopK selection, max context and optional output.
   domain larger than `2**24`. The same named constant as the CANN helper is
   passed as a compile-time float key; valid IDs are below it and exact in FP32.
   External IDs/counts remain int32, with exact integer comparison required.
-- Compile-time arguments: `BLOCK_SIZE`, `TOPK`, `ROWS`, `TILE`, `SENTINEL`.
+- With forced pages, ordinary input candidates must exclude those pages.
+  Recent pages override overlapping initial pages. Forced pages precede the
+  score-ranked ordinary winners before valid-slot masking, preserving short histories.
+- Compile-time arguments: `BLOCK_SIZE`, `TOPK`, `ROWS`, `TILE`, `SENTINEL`,
+  `INIT_BLOCKS`, `LOCAL_BLOCKS`.
   Tensor contents and ordinary scalar sizes/strides are runtime arguments;
   dtype/alignment/value-one specialization can still create extra binaries.
   Log actual keys and shapes on A5 before claiming bounded compilation.
