@@ -908,6 +908,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                     self.attn_groups,
                     **({} if legacy_draft_init else {"kernel_block_sizes": self.kernel_block_sizes}),
                 )
+            self._validate_draft_kernel_block_sizes()
             metadata_groups.extend(self.speculator.attn_groups)
 
         _initialize_310p_kernel_block_table_buffers(
@@ -948,6 +949,52 @@ class NPUModelRunner310V2(NPUModelRunner):
         return bool(
             kv_cache_config.has_mamba_layers and uses_eagle_speculator and spec_config.num_speculative_tokens > 1
         )
+
+    @staticmethod
+    def _effective_kernel_block_size(group: Any, fallback_block_sizes: Sequence[int] | None = None) -> int:
+        kernel_block_size = getattr(group, "kernel_block_size", None)
+        if kernel_block_size is not None:
+            return int(kernel_block_size)
+        if fallback_block_sizes is not None:
+            group_id = getattr(group, "kv_cache_group_id", None)
+            if isinstance(group_id, int) and 0 <= group_id < len(fallback_block_sizes):
+                return int(fallback_block_sizes[group_id])
+        return int(group.kv_cache_spec.block_size)
+
+    def _validate_draft_kernel_block_sizes(self) -> None:
+        """Check that draft AttentionGroups match the cache layout of their layers."""
+        if not isinstance(self.speculator, DraftModelSpeculator):
+            return
+        allocated_by_layer: dict[str, int] = {}
+        for groups in self.attn_groups:
+            for group in groups:
+                layer_names = getattr(group, "layer_names", None)
+                if not layer_names:
+                    continue
+                allocated_size = self._effective_kernel_block_size(group, self.kernel_block_sizes)
+                for layer_name in layer_names:
+                    allocated_by_layer[layer_name] = allocated_size
+
+        for groups in self.speculator.attn_groups:
+            for draft_group in groups:
+                layer_names = getattr(draft_group, "layer_names", None)
+                if not layer_names:
+                    continue
+                expected_sizes = {allocated_by_layer[name] for name in layer_names if name in allocated_by_layer}
+                if not expected_sizes:
+                    continue
+                if len(expected_sizes) > 1:
+                    raise RuntimeError(
+                        f"310P draft AttentionGroup spans layers with mismatched KV page sizes: "
+                        f"layers={layer_names}, sizes={sorted(expected_sizes)}."
+                    )
+                expected_size = next(iter(expected_sizes))
+                actual_size = self._effective_kernel_block_size(draft_group)
+                if actual_size != expected_size:
+                    raise RuntimeError(
+                        f"310P draft AttentionGroup kernel_block_size ({actual_size}) does not match "
+                        f"allocated KV page size ({expected_size}) for layers {layer_names}."
+                    )
 
     def _init_kv_zero_meta(self) -> None:
         self.kv_block_zeroer = AscendKVBlockZeroer310V2(self.device, is_pin_memory_available())
