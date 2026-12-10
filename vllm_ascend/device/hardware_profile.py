@@ -153,6 +153,10 @@ class HardwareCapability(Enum):
     INDEXER_QUANT_CACHE = auto()
     # Prepare per-token INT8 KDA projection inputs before the BFG stream wait.
     KDA_INT8_QUANT_OVERLAP = auto()
+    # ACLNN package includes the Kimi decode concat, gated RMSNorm and post-SFA gate.
+    KIMI_DECODE_FUSED_OPS = auto()
+    # Six logical beta columns in fused QKV/beta concat.
+    KDA_CONCAT_SIX_BETA_COLUMNS = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -480,6 +484,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                HardwareCapability.KIMI_DECODE_FUSED_OPS,
+                HardwareCapability.KDA_CONCAT_SIX_BETA_COLUMNS,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
@@ -552,6 +558,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
                     HardwareCapability.DEEPGEMM_MEGA_MHC,
+                    HardwareCapability.KIMI_DECODE_FUSED_OPS,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,

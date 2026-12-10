@@ -1,0 +1,4 @@
+pr: 24597
+entries:
+  - category: performance
+    text: Added fused Kimi DSA post-SFA gating and output packing on Ascend A3 and A5.

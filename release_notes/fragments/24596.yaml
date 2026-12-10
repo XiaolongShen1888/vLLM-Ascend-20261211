@@ -1,0 +1,4 @@
+pr: 24596
+entries:
+  - category: performance
+    text: Fused Kimi KDA gated RMSNorm with output packing on Ascend A3 and A5.
