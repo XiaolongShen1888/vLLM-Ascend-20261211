@@ -441,7 +441,13 @@ class OProjRowParallelOp(CustomRowParallelOp):
         # The caller supplies a flattened [tp, capacity, chunk] buffer.
         chunk_size = self.input_size_per_partition
         total_batch_size = local_batch_size * self.tp_size
-        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=send_buf.dtype, device=send_buf.device)
+        expected_numel = total_batch_size * chunk_size
+        if send_buf.ndim != 1 or not send_buf.is_contiguous() or send_buf.numel() != expected_numel:
+            raise ValueError(
+                f"send_buf must be a contiguous 1-D tensor with {expected_numel} elements, "
+                f"got shape {tuple(send_buf.shape)} and stride {send_buf.stride()}"
+            )
+        recv_buf = torch.empty(expected_numel, dtype=send_buf.dtype, device=send_buf.device)
 
         # Perform all-to-all communication
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
