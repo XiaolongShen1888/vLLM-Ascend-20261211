@@ -222,8 +222,26 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
         builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
         builder.index_page_offsets = torch.arange(pages_per_block, dtype=torch.int32, device="npu")
         builder.expanded_index_tables = {}
-        builder.max_decode_reqs = requests
+        builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=requests))
+        builder.block_size, builder.index_page_shards, builder.index_page_rank = page, world, rank
         manager, seq = manager_ids.npu(), seqs.npu()
+        # Gather the actual per-rank cache rows, then independently recover
+        # each logical page, including shared IDs, a tail page and padding.
+        seq_cpu = torch.tensor([0, 128, 129, 68 * page + 5], dtype=torch.int32)
+        table = builder._expand_index_block_table(manager)
+        gather_ids, gathered_table = builder._build_prefill_gather_metadata(table, seq_cpu)
+        physical = torch.arange((requests * manager_width + 1) * pages_per_block, device="npu")
+        rebuilt = gather(physical.index_select(0, gather_ids) + rank * 100000, 0)[gathered_table.long()].cpu()
+        for request, length in enumerate(seq_cpu.tolist()):
+            count = (length + page - 1) // page
+            expected = []
+            for logical in range(count):
+                owner, column = logical % world, logical // world
+                block, offset = divmod(column, pages_per_block)
+                expected.append(owner * 100000 + int(manager_ids[request, block]) * pages_per_block + offset)
+            assert rebuilt[request, :count].tolist() == expected
+            assert (gathered_table[request, count:] == 0).all()
+
         local_lens = torch.empty(requests, dtype=torch.int32, device="npu")
         limits = torch.empty(requests * query_len, dtype=torch.int32, device="npu")
         query = torch.zeros((requests * query_len, heads, page), dtype=torch.bfloat16, device="npu")
@@ -290,9 +308,10 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
 
         def run():
             current_trace[0] = trace
-            table = builder._local_index_block_table(manager)
-            history = (seq - 1).clamp_min(0) // page * page
-            build_local_key_lengths(history, local_lens, world, rank, page)
+            table = builder._expand_index_block_table(manager)
+            torch.sub(seq, 1, out=local_lens)
+            local_lens.clamp_min_(0).div_(page, rounding_mode="floor").mul_(page)
+            build_local_key_lengths(local_lens, local_lens, world, rank, page)
             return msa_m3_npu.minimax_m3_index_decode_sharded(
                 query,
                 cache,
@@ -348,7 +367,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             output = run()
-        physical_table = builder._local_index_block_table(manager)
+        physical_table = builder._expand_index_block_table(manager)
         if pages_per_block == 1:
             assert physical_table.data_ptr() == manager.data_ptr()
         buffers = [

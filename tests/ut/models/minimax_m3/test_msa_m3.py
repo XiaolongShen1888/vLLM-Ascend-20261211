@@ -324,41 +324,48 @@ def test_sparse_backend_get_name() -> None:
     assert AscendMiniMaxM3SparseBackend.is_sparse() is True
 
 
-def test_prefill_index_pages_accepts_empty_padded_batch():
-    pages, compact = msa_m3_module._prefill_index_pages(
-        torch.empty((0, 4), dtype=torch.int32), torch.empty(0, dtype=torch.int32), 4, 0, 1
-    )
-    assert pages.shape == (0,) and pages.dtype == torch.int64
-    assert compact.shape == (0, 0) and compact.dtype == torch.int32
-
-
-@pytest.mark.parametrize("shards,n,stripe", [(2, 1, 1), (4, 2, 1), (2, 4, 2), (4, 1, 2)])
-def test_index_pages_preserve_group_span_and_shared_prefix(shards, n, stripe):
-    counts = [13, 7]
-    tables = torch.tensor([[9, 5, 2, 12, 4, 8, 1, 7], [9, 5, 7, 1, 3, 2, 4, 6]], dtype=torch.int32)
+@pytest.mark.parametrize("rows", [0, 2])
+def test_prefill_gather_metadata_accepts_empty_padded_batch(rows):
     builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
+    builder.block_size, builder.index_page_shards, builder.index_page_rank = 128, 4, 0
+    gather_page_ids, gathered_block_table = builder._build_prefill_gather_metadata(
+        torch.full((rows, 4), -1, dtype=torch.int32), torch.zeros(rows, dtype=torch.int32)
+    )
+    assert gather_page_ids.shape == (0,) and gather_page_ids.dtype == torch.int64
+    assert gathered_block_table.shape == (rows, 0) and gathered_block_table.dtype == torch.int32
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_index_pages_preserve_group_span_and_shared_prefix(n):
+    shards, counts = 4, [13, 7, 0]
+    tables = torch.tensor([[9, 5, 2, 12, 4, 8, 1, 7], [9, 5, 7, 1, 3, 2, 4, 6], [-1] * 8], dtype=torch.int32)
+    builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
+    builder.block_size, builder.index_page_shards = 128, shards
     builder.index_page_offsets = torch.arange(n, dtype=torch.int32)
-    builder.max_decode_reqs, builder.expanded_index_tables = 2, {}
-    address = builder._local_index_block_table(tables).data_ptr()
-    tables[:, 0] = 12
-    expanded = builder._local_index_block_table(tables)
+    builder.vllm_config, builder.expanded_index_tables = _make_vllm_config(), {}
+    builder.vllm_config.scheduler_config.max_num_seqs = len(counts)
+    address = builder._expand_index_block_table(tables).data_ptr()
+    tables[:2, 0] = 12
+    expanded = builder._expand_index_block_table(tables)
     assert expanded.data_ptr() == address
     assert n != 1 or expanded is tables
     gathered = []
     for rank in range(shards):
-        pages, compact = msa_m3_module._prefill_index_pages(
-            expanded, torch.tensor([count * 128 - 1 for count in counts]), shards, rank, stripe
+        builder.index_page_rank = rank
+        gather_page_ids, gathered_block_table = builder._build_prefill_gather_metadata(
+            expanded, torch.tensor([max(count * 128 - 1, 0) for count in counts])
         )
-        gathered.append(100000 * rank + pages)
-    rebuilt = torch.cat(gathered)[compact.long()]
+        assert (gather_page_ids >= 0).all()
+        gathered.append(100000 * rank + gather_page_ids)
+    rebuilt = torch.cat(gathered)[gathered_block_table.long()]
     for row, count in enumerate(counts):
         expected = []
         for page in range(count):
-            owner = page // stripe % shards
-            column = page // (shards * stripe) * stripe + page % stripe
+            owner, column = page % shards, page // shards
             block, offset = divmod(column, n)
             expected.append(owner * 100000 + tables[row, block].item() * n + offset)
         assert rebuilt[row, :count].tolist() == expected
+        assert (gathered_block_table[row, count:] == 0).all()
 
 
 @patch("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config")
@@ -911,7 +918,7 @@ def test_indexer_metadata_builder(batch_spec: BatchSpec) -> None:
             assert rebuilt.prefill.start_loc.data_ptr() == metadata.prefill.start_loc.data_ptr()
 
 
-@pytest.mark.parametrize("tp,n,cann", [(2, 1, False), (4, 2, True)])
+@pytest.mark.parametrize("tp,n,cann", [(4, 1, False), (4, 1, True), (4, 2, True)])
 @pytest.mark.parametrize(
     "seq_lens,query_lens,split",
     [
@@ -939,7 +946,14 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         ("split_decodes_and_prefills", lambda *a, **k: split),
     ):
         monkeypatch.setattr(msa_m3_module, name, value)
-    lengths, remap = MagicMock(), MagicMock()
+    histories = []
+
+    def fill_local_lengths(source, destination, world, owner, page):
+        histories.append(source.clone())
+        local = [sum(p % world == owner for p in range(int(length) // page)) * page for length in source]
+        destination.copy_(torch.tensor(local, dtype=destination.dtype))
+
+    lengths, remap = MagicMock(side_effect=fill_local_lengths), MagicMock()
     monkeypatch.setattr(msa_m3_module, "build_local_key_lengths", lengths)
     monkeypatch.setattr(msa_m3_module, "remap_index_slots", remap)
     span = 128 * tp * n
@@ -951,12 +965,22 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     common.num_actual_tokens = split[2] + split[3]
     common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
     active, addresses = split[2] // 8, None
+    input_lengths = common.seq_lens.clone()
+    persistent = [
+        builder.context_len_buffer,
+        builder.local_seq_lens_buffer,
+        builder.local_page_limit_buffer,
+        builder.index_slot_mapping,
+        builder.index_query_offsets,
+    ]
+    assert len({t.data_ptr() for t in persistent}) == len(persistent)
     for step in range(2):
         lengths.reset_mock()
         remap.reset_mock()
         common.block_table_tensor.add_(step)
         metadata = builder.build(0, common)
         assert (metadata.num_decodes, metadata.num_prefills) == (active, split[1])
+        torch.testing.assert_close(common.seq_lens, input_lengths, rtol=0, atol=0)
         buffers = [metadata.slot_mapping, builder.context_len_buffer]
         if metadata.prefill is not None:
             buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]
@@ -968,7 +992,10 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
             expected = torch.tensor(
                 [max(int(x) - 1, 0) // 128 * 128 for x in common.seq_lens[:active]], dtype=torch.int32
             )
-            torch.testing.assert_close(source, expected, rtol=0, atol=0)
+            torch.testing.assert_close(histories[-1], expected, rtol=0, atol=0)
+            assert source.data_ptr() == destination.data_ptr()
+            local = [sum(p % tp == rank for p in range(int(length) // 128)) * 128 for length in expected]
+            torch.testing.assert_close(metadata.decode.local_seq_lens, torch.tensor(local, dtype=torch.int32))
             assert destination.data_ptr() == metadata.decode.local_seq_lens.data_ptr()
             assert destination.data_ptr() == builder.local_seq_lens_buffer.data_ptr()
             limits = []
@@ -1422,7 +1449,7 @@ def test_a5_indexer_forward_keeps_original_prefill_path(tp, rank) -> None:
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         max_query_len=1,
         max_seq_len=129,
-        local_index_pages=torch.tensor([0, 1]) if tp > 1 else None,
+        gather_page_ids=torch.tensor([0, 1]) if tp > 1 else None,
     )
     metadata = AscendMiniMaxM3IndexerMetadata(
         seq_lens=prefill_metadata.seq_lens,
@@ -2173,12 +2200,11 @@ def test_index_score_uses_operator_sparse_count(fused_index_ops: MagicMock) -> N
     assert counts is sparse_count
 
 
-@pytest.mark.parametrize("with_counts", [False, True])
-def test_index_score_requests_local_values(fused_index_ops: MagicMock, with_counts: bool) -> None:
+def test_index_score_requests_local_values(fused_index_ops: MagicMock) -> None:
     indices = torch.zeros(2, 2, 16, dtype=torch.int32)
     values = torch.randn(indices.shape)
     counts = torch.full((2, 2), 16, dtype=torch.int32)
-    fused_index_ops.return_value = (indices, values, counts) if with_counts else (indices, values)
+    fused_index_ops.return_value = (indices, values, counts)
     actual, scores = _minimax_m3_index_score_topk(**_index_score_call_operands(), topk=16, return_values=True)
     assert actual is indices and scores is values
     kwargs = fused_index_ops.call_args.kwargs
@@ -2186,7 +2212,7 @@ def test_index_score_requests_local_values(fused_index_ops: MagicMock, with_coun
     assert kwargs["init_blocks"] == kwargs["local_blocks"] == 0
 
 
-@pytest.mark.parametrize("mode", ["native_scores", "indices_only", "integer_counts", "type_error", "runtime_error"])
+@pytest.mark.parametrize("mode", ["native_scores", "missing_scores", "type_error", "runtime_error"])
 def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, mode):
     query_len, heads, topk, width = 8, 4, 16, 12
     query, cache = torch.empty(query_len, heads, 128), torch.empty(24, 128, 128)
@@ -2199,24 +2225,20 @@ def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, m
         failure = error("operator failure")
         fused_index_ops.side_effect = failure
     else:
-        fused_index_ops.return_value = (
-            columns
-            if mode == "indices_only"
-            else (columns, torch.zeros_like(columns) if mode == "integer_counts" else values)
-        )
+        fused_index_ops.return_value = (columns, None if mode == "missing_scores" else values, None)
     rows = heads * query_len
     packed = torch.zeros(rows, topk, 2, dtype=torch.int32)
     pack = MagicMock(return_value=packed)
-    merge = MagicMock(return_value=torch.arange(topk, dtype=torch.int32).expand(rows // 2, 1, -1))
+    merge = MagicMock(return_value=torch.arange(topk, dtype=torch.int32).expand(rows // 4, 1, -1))
     finish = MagicMock()
     group = SimpleNamespace(
-        world_size=2, rank_in_group=1, all_gather=MagicMock(side_effect=lambda x, dim: x.repeat(2, 1, 1))
+        world_size=4, rank_in_group=3, all_gather=MagicMock(side_effect=lambda x, dim: x.repeat(4, 1, 1))
     )
     monkeypatch.setattr(msa_m3_npu_module, "get_tp_group", lambda: group)
     monkeypatch.setattr(msa_m3_npu_module, "pack_local_candidates", pack)
     monkeypatch.setattr(msa_m3_npu_module, "merge_packed_candidates", merge)
     monkeypatch.setattr(msa_m3_npu_module, "decode_index_postprocess_sorted", finish)
-    limits = ((context + torch.arange(query_len, dtype=torch.int32) + 128) // 128 - 1) // 2
+    limits = ((context + torch.arange(query_len, dtype=torch.int32) + 128) // 128 - 1) // 4
     operands = (
         query,
         cache,
@@ -2244,13 +2266,13 @@ def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, m
         indices, counts = msa_m3_npu_module.minimax_m3_index_decode_sharded(
             *operands, topk=topk, init_blocks=0, local_blocks=1, local_page_limits=limits
         )
-        assert indices.shape == (2, query_len, topk) and counts.shape == (2, query_len)
+        assert indices.shape == (1, query_len, topk) and counts.shape == (1, query_len)
         assert pack.call_args.args[0].shape == (rows, 1, topk)
-        assert pack.call_args.args[2:] == (2, 1, 1)
+        assert pack.call_args.args[2:] == (4, 3, 1)
         group.all_gather.assert_called_once_with(packed, dim=0)
-        assert merge.call_args.args[1:] == (rows // 2, 2, topk)
+        assert merge.call_args.args[1:] == (rows // 4, 4, topk)
         raw = finish.call_args.args[0]
-        assert raw.shape == (2, query_len, topk)
+        assert raw.shape == (1, query_len, topk)
         assert finish.call_args.kwargs == {"init_blocks": 0, "local_blocks": 1}
         torch.testing.assert_close(finish.call_args.args[1], context + query_len, rtol=0, atol=0)
     assert fused_index_ops.call_args.kwargs["return_choice"] == 2

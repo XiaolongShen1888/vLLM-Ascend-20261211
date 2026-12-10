@@ -558,18 +558,7 @@ def _minimax_m3_index_score_topk(
         local_blocks=local_blocks,
     )
     if return_values:
-        # Older wrappers can return IDs alone, or IDs and integer counts.
-        indices = output[0] if isinstance(output, (tuple, list)) else output
-        scores = output[1] if isinstance(output, (tuple, list)) and len(output) > 1 else None
-        if not (
-            isinstance(indices, torch.Tensor)
-            and indices.dtype == torch.int32
-            and isinstance(scores, torch.Tensor)
-            and scores.dtype == torch.float32
-            and indices.shape == scores.shape == (idx_q.shape[1], idx_q.shape[0], topk)
-        ):
-            scores = None
-        return indices, scores
+        return output[0], output[1]
     return _split_fused_index_score_output(output, need_counts=need_counts)
 
 

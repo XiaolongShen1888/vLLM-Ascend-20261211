@@ -364,29 +364,7 @@ class AscendMiniMaxM3IndexerPrefillMetadata:
     max_query_len: int
     max_seq_len: int
     start_loc: torch.Tensor | None = None
-    local_index_pages: torch.Tensor | None = None
-
-
-def _prefill_index_pages(
-    table: torch.Tensor, seq_lens_cpu: torch.Tensor, shards: int, rank: int, stripe: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reconstruct logical-page order after gathering equal-sized rank-local page lists."""
-    counts = (seq_lens_cpu + _MSA_INDEX_BLOCK_SIZE - 1) // _MSA_INDEX_BLOCK_SIZE
-    width = int(counts.max()) if counts.numel() else 0
-    columns = torch.arange(width, device="cpu")
-    owner = columns // stripe % shards
-    local = columns // (shards * stripe) * stripe + columns % stripe
-    # Size the list by logical position. Duplicate/shared physical IDs and
-    # partial final stripes therefore give every rank the same gather count.
-    local_width = min(table.shape[1], ((width + shards * stripe - 1) // (shards * stripe)) * stripe)
-    rows = torch.arange(table.shape[0], device="cpu")[:, None]
-    local_columns = torch.arange(local_width, device="cpu")
-    global_columns = (local_columns // stripe * shards + rank) * stripe + local_columns % stripe
-    valid = (global_columns < counts[:, None]).to(table.device, non_blocking=True)
-    pages = torch.where(valid, table[:, :local_width], 0).clamp_min_(0)
-    gathered = (owner * table.shape[0] + rows) * local_width + local
-    compact = torch.where(columns < counts[:, None], gathered, 0)
-    return pages.flatten().long(), compact.to(table.device, table.dtype, non_blocking=True)
+    gather_page_ids: torch.Tensor | None = None
 
 
 @dataclass
@@ -449,9 +427,6 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 raise ValueError(f"Index K block span {span} must be a multiple of 128 x TP")
             self.index_page_offsets = torch.arange(pages_per_rank, dtype=torch.int32, device=device)
             self.expanded_index_tables: dict[int, torch.Tensor] = {}
-            self.pages_per_stripe = vllm_config.parallel_config.cp_kv_cache_interleave_size // self.block_size
-            self.max_decode_reqs = vllm_config.scheduler_config.max_num_seqs
-            self.history_seq_lens_buffer = torch.empty_like(self.context_len_buffer)
             self.local_seq_lens_buffer = torch.empty_like(self.context_len_buffer)
             self.local_page_limit_buffer = torch.zeros_like(self.context_len_buffer)
             self.index_query_offsets = torch.arange(self.context_len_buffer.numel(), dtype=torch.int32, device=device)
@@ -471,16 +446,40 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             )
         self.attn_mask_builder = AttentionMaskBuilder(device) if _USE_ASCENDC_INDEX_SCORE_PREFILL else None
 
-    def _local_index_block_table(self, table: torch.Tensor) -> torch.Tensor:
+    def _expand_index_block_table(self, table: torch.Tensor) -> torch.Tensor:
         n = self.index_page_offsets.numel()
         if n == 1:
             return table
         rows, cols = table.shape
         if cols not in self.expanded_index_tables:
-            self.expanded_index_tables[cols] = table.new_empty((max(rows, self.max_decode_reqs), cols, n))
+            self.expanded_index_tables[cols] = table.new_empty(
+                (max(rows, self.vllm_config.scheduler_config.max_num_seqs), cols, n)
+            )
         pages = self.expanded_index_tables[cols][:rows]
         torch.add(self.index_page_offsets, table.unsqueeze(-1), alpha=n, out=pages)
         return pages.flatten(1)
+
+    def _build_prefill_gather_metadata(
+        self, table: torch.Tensor, seq_lens_cpu: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build physical page IDs and restore logical order after rank-major gathering."""
+        counts = (seq_lens_cpu + self.block_size - 1) // self.block_size
+        width = int(counts.max()) if counts.numel() else 0
+        columns = torch.arange(width, device="cpu")
+        owner = columns % self.index_page_shards
+        local = columns // self.index_page_shards
+        # Size lists by logical position so shared physical IDs and a partial
+        # final page still give every rank the same collective count.
+        local_width = min(table.shape[1], (width + self.index_page_shards - 1) // self.index_page_shards)
+        rows = torch.arange(table.shape[0], device="cpu")[:, None]
+        global_columns = torch.arange(local_width, device="cpu") * self.index_page_shards + self.index_page_rank
+        valid = (global_columns < counts[:, None]).to(table.device, non_blocking=True)
+        gather_page_ids = torch.where(valid, table[:, :local_width], 0).clamp_min_(0).flatten().long()
+        gathered = (owner * table.shape[0] + rows) * local_width + local
+        gathered_block_table = torch.where(columns < counts[:, None], gathered, 0).to(
+            table.device, table.dtype, non_blocking=True
+        )
+        return gather_page_ids, gathered_block_table
 
     def build(
         self,
@@ -495,7 +494,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         group_slots = common_attn_metadata.slot_mapping
         sharded = self.index_page_shards > 1
         if sharded:
-            block_table = self._local_index_block_table(block_table)
+            block_table = self._expand_index_block_table(block_table)
         slot_mapping = self.index_slot_mapping[: group_slots.numel()] if sharded else group_slots
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
 
@@ -537,25 +536,21 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 num_decode_tokens,
                 out=cu_seqlens_q,
             )
-            prefill_table = block_table[num_decodes:prefill_end]
-            local_index_pages = None
+            gathered_block_table = block_table[num_decodes:prefill_end]
+            gather_page_ids = None
             if sharded:
-                local_index_pages, prefill_table = _prefill_index_pages(
-                    prefill_table,
-                    prefill_seq_lens_cpu,
-                    self.index_page_shards,
-                    self.index_page_rank,
-                    self.pages_per_stripe,
+                gather_page_ids, gathered_block_table = self._build_prefill_gather_metadata(
+                    gathered_block_table, prefill_seq_lens_cpu
                 )
             prefill_metadata = AscendMiniMaxM3IndexerPrefillMetadata(
                 cu_seqlens_q=cu_seqlens_q,
                 seq_lens=seq_lens[num_decodes:prefill_end],
                 context_lens=prefill_context_lens,
-                block_table=prefill_table,
+                block_table=gathered_block_table,
                 max_query_len=common_attn_metadata.max_query_len,
                 max_seq_len=common_attn_metadata.max_seq_len,
                 start_loc=prefill_start_loc,
-                local_index_pages=local_index_pages,
+                gather_page_ids=gather_page_ids,
             )
 
         decode_metadata: AscendMiniMaxM3IndexerDecodeMetadata | None = None
@@ -563,7 +558,6 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         if sharded:
             self.local_page_limit_buffer.zero_()
         if num_decodes > 0:
-            qsl_cpu = common_attn_metadata.query_start_loc_cpu
             query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
             decode_query_len = int(query_lens_cpu[0].item())
             active_decodes = _active_decode_num_reqs(num_decodes, num_decode_tokens, decode_query_len)
@@ -581,12 +575,13 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             if sharded and active_decodes > 0:
                 # FullAttentionManager owns a valid logical prefix. Native TopK
                 # reads it directly; the final page is restored as a recent page.
-                history = self.history_seq_lens_buffer[:active_decodes]
-                torch.sub(decode_seq_lens, 1, out=history)
-                history.clamp_min_(0).div_(self.block_size, rounding_mode="floor").mul_(self.block_size)
                 local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
+                torch.sub(decode_seq_lens, 1, out=local_seq_lens)
+                local_seq_lens.clamp_min_(0).div_(self.block_size, rounding_mode="floor").mul_(self.block_size)
+                # The elementwise conversion consumes the global lengths before
+                # overwriting them; only local lengths are live after this call.
                 build_local_key_lengths(
-                    history, local_seq_lens, self.index_page_shards, self.index_page_rank, self.block_size
+                    local_seq_lens, local_seq_lens, self.index_page_shards, self.index_page_rank, self.block_size
                 )
                 tokens = active_decodes * decode_query_len
                 local_page_limits = self.local_page_limit_buffer[:tokens]
@@ -780,10 +775,10 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
             assert p is not None
             prefill_iq = iq[num_decode_tokens:]
             prefill_kv = kv
-            if p.local_index_pages is not None:
+            if p.gather_page_ids is not None:
                 group = get_tp_group()
                 local_kv = kv[0] if isinstance(kv, (tuple, list)) else kv
-                prefill_kv = group.all_gather(local_kv.index_select(0, p.local_index_pages), dim=0)
+                prefill_kv = group.all_gather(local_kv.index_select(0, p.gather_page_ids), dim=0)
                 first_head = group.rank_in_group * self.num_index_heads // group.world_size
                 prefill_iq = prefill_iq[:, first_head : first_head + self.num_kv_heads].contiguous()
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:
