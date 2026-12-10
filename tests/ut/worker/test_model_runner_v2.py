@@ -58,6 +58,7 @@ def _make_runner(*args, **kwargs):
     runner.vllm_config = SimpleNamespace(
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        num_spec_tokens_for_verification=0,
     )
     runner.max_num_tokens = 16
     runner.max_num_reqs = 16
@@ -89,6 +90,8 @@ def _make_runner(*args, **kwargs):
     runner.sync_spec_pp_cpu_counts = False
     runner.speculative_config = None
     runner.speculator = None
+    # Set by GPUModelRunner.__init__; _dummy_run labels its dummy scheduler output with it.
+    runner.num_speculative_steps = 0
     # vLLM main suppresses EPLB even for `skip_eplb` dummy runs, so the
     # attribute must exist on every runner built here.
     runner.eplb = SimpleNamespace(suppress=nullcontext, step=Mock())  # type: ignore[assignment]
@@ -1067,32 +1070,45 @@ def test_pool_closes_dump_cycle_for_pooling_models():
     debugger.step.assert_called_once_with()
 
 
+@pytest.mark.parametrize("allow_skip_drafts", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp):
+def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, allow_skip_drafts):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
     outputs = (Mock(), Mock())
+    dummy_kwargs = {} if vllm_version_is("0.34.0") else {"allow_skip_drafts": allow_skip_drafts}
 
     with (
         patch.object(GPUModelRunner, "_dummy_run", return_value=outputs) as parent_dummy_run,
         patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=lmhead_tp),
     ):
-        result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True)
+        result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True, **dummy_kwargs)
 
     assert result[0] is outputs[0]
     assert result[1] is outputs[1]
-    parent_dummy_run.assert_called_once_with(
-        8,
-        skip_attn=False,
-        uniform_decode=False,
-        context_len=0,
-        skip_eplb=True,
-        is_profile=is_profile,
-    )
+    if vllm_version_is("0.34.0"):
+        parent_dummy_run.assert_called_once_with(
+            8,
+            skip_attn=False,
+            uniform_decode=False,
+            context_len=0,
+            skip_eplb=True,
+            is_profile=is_profile,
+        )
+    else:
+        parent_dummy_run.assert_called_once_with(
+            8,
+            skip_attn=False,
+            uniform_decode=False,
+            context_len=0,
+            skip_eplb=True,
+            is_profile=is_profile,
+            allow_skip_drafts=allow_skip_drafts,
+        )
     # Capture/profiling forwards must not leak into the first real step.
     debugger.step.assert_called_once_with(dump=False)
     # The lmhead TP join happens inside execute_model; do not repeat it here.
@@ -1280,7 +1296,15 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     build = Mock(return_value={})
     monkeypatch.setattr(default, "build_attn_metadata", build)
     monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
-    state.prepare_attn(batch, CUDAGraphMode.FULL, (), torch.empty(0), [], None, for_capture=True)
+    state.prepare_attn(
+        batch,  # type: ignore[arg-type]
+        CUDAGraphMode.FULL,
+        (),
+        torch.empty(0),
+        [],
+        None,
+        for_capture=True,  # type: ignore[arg-type]
+    )
     assert build.call_args.kwargs["max_query_len"] == expected
 
 
@@ -2546,12 +2570,14 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner.kv_cache_config = SimpleNamespace(num_blocks=5856)
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     exclusions = {("target", 4), ("target", 5), ("draft", 4), ("draft", 5)}
-    runner.sparse_kv_offload_manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    runner.sparse_kv_offload_manager = SimpleNamespace(  # type: ignore[assignment]
+        get_topk_cache_components=Mock(return_value=exclusions)
+    )
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
         runner._init_kv_zero_meta()
 
-    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
+    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()  # type: ignore[attr-defined]
     assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
