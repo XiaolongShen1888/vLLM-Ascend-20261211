@@ -1452,108 +1452,72 @@ def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> No
     assert mapped.tolist() == [[6, 7, 8, 9, 10, 11, 18, 19, 20], [15, 16, 17, 24, 25, 26, 30, 31, 32]]
 
 
-def test_legacy_draft_metadata_uses_runner_kernel_block_size() -> None:
+def test_draft_metadata_uses_runner_kernel_block_size(monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu import attn_utils
+
     from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.device = torch.device("cpu")
-    runner.vllm_config = MagicMock()
-    runner.vllm_config.model_config.max_model_len = 512
-    runner.vllm_config.scheduler_config.max_num_seqs = 4
-    runner.kernel_block_sizes = [64]
-    target_group = SimpleNamespace(
-        layer_names=["model.layers.0.self_attn", "model.layers.draft_0.self_attn"],
-        kv_cache_spec=SimpleNamespace(block_size=128),
-        kv_cache_group_id=0,
-        kernel_block_size=64,
-    )
-    runner.attn_groups = [[target_group]]
-
-    created_specs: list[Any] = []
+    created_sizes: list[int] = []
 
     class FakeBuilder:
         requires_block_table_width = False
 
         def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
-            del layer_names, vllm_config, device, kwargs
-            created_specs.append(kv_cache_spec)
+            created_sizes.append(kv_cache_spec.block_size)
 
-    class FakeDraftBackend:
-        get_supported_kernel_block_sizes = staticmethod(AscendAttentionBackend310.get_supported_kernel_block_sizes)
-        get_supported_kernel_block_sizes_for_layers = classmethod(
-            lambda cls, spec, layer_names: AscendAttentionBackend310.get_supported_kernel_block_sizes(spec)
-        )
-
+    class DraftBackend(AscendAttentionBackend310):
         @staticmethod
         def get_builder_cls():
             return FakeBuilder
 
-    draft_spec = FullAttentionSpec(
-        block_size=128,
-        num_kv_heads=2,
-        head_size=128,
-        dtype=torch.float16,
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        parallel_config=SimpleNamespace(use_ubatching=False),
+        model_config=SimpleNamespace(max_model_len=512),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
-    draft_group = AttentionGroup(
-        backend=FakeDraftBackend,  # type: ignore[arg-type]
-        layer_names=["model.layers.draft_0.self_attn"],
-        kv_cache_spec=draft_spec,
-        kv_cache_group_id=0,
-        metadata_builders=[],
+    draft_name = "model.layers.draft_0.self_attn"
+    draft_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.float16)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[draft_name], kv_cache_spec=draft_spec)],
     )
-    draft_vllm_config = MagicMock()
-    draft_vllm_config.model_config.max_model_len = 512
-    draft_vllm_config.scheduler_config.max_num_seqs = 4
-    runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
-    runner.speculator.attn_groups = [[draft_group]]
-    kv_cache_group = SimpleNamespace(
-        kv_cache_spec=draft_spec,
-        max_num_blocks_per_req=lambda cfg: 4,
-    )
-    kv_cache_config = SimpleNamespace(kv_cache_groups=[kv_cache_group])
+    draft_layer = SimpleNamespace(get_attn_backend=lambda: DraftBackend, kv_sharing_target_layer_name=None)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {draft_name: draft_layer})
+    monkeypatch.setattr(attn_utils, "get_attn_cg_support", lambda *_: None)
 
-    with use_draft_kernel_block_sizes(kv_cache_config, runner.kernel_block_sizes):
-        (draft_size,) = prepare_ascend_kernel_block_sizes(kv_cache_config, [[draft_group]])
-        builder_kwargs = {} if model_runner_module.vllm_version_is("0.34.0") else {"kv_cache_group": kv_cache_group}
-        draft_group.create_metadata_builders(
-            draft_vllm_config, runner.device, kernel_block_size=draft_size, **builder_kwargs
+    # The draft backend alone accepts 128, but the runner chose 64 for the group.
+    device = torch.device("cpu")
+    target_groups, _, draft_only_sizes = attn_utils.init_attn_backend(kv_cache_config, vllm_config, device)
+    assert draft_only_sizes == [128]
+    assert created_sizes == [128]
+    created_sizes.clear()
+
+    drafter = SimpleNamespace(
+        attn_vllm_config=vllm_config,
+        device=device,
+        draft_attn_layer_names={draft_name},
+        speculative_config=SimpleNamespace(prefill_context_kv_only=False),
+        _configure_decode_metadata_update=lambda: None,
+    )
+    is_release = model_runner_module.vllm_version_is("0.34.0")
+    context = use_draft_kernel_block_sizes(kv_cache_config, [64]) if is_release else nullcontext()
+    kwargs = {} if is_release else {"kernel_block_sizes": [64]}
+    with context:
+        model_runner_module.DraftModelSpeculator.set_attn(
+            drafter, None, kv_cache_config, None, None, target_groups, **kwargs
         )
-    runner._validate_draft_kernel_block_sizes()
 
+    [[draft_group]] = drafter.attn_groups
+    assert created_sizes == [64]
     assert draft_group.kernel_block_size == 64
-    assert draft_group.kernel_block_table is not None
-    assert draft_group.kernel_block_offsets is not None
     assert draft_group.kernel_block_offsets.tolist() == [0, 1]
-    assert len(created_specs) == 1
-    assert created_specs[0].block_size == 64
-
-
-def test_validate_draft_kernel_block_sizes_raises_on_mismatch() -> None:
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.device = torch.device("cpu")
-    runner.vllm_config = MagicMock()
-    runner.kernel_block_sizes = [64]
-    runner.attn_groups = [
-        [
-            SimpleNamespace(
-                layer_names=["model.layers.draft_0.self_attn"],
-                kv_cache_spec=SimpleNamespace(block_size=128),
-                kv_cache_group_id=0,
-                kernel_block_size=64,
-            )
-        ]
-    ]
-    draft_group = SimpleNamespace(
-        layer_names=["model.layers.draft_0.self_attn"],
-        kv_cache_spec=SimpleNamespace(block_size=128),
-        kv_cache_group_id=0,
-        kernel_block_size=None,
-    )
-    runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
-    runner.speculator.attn_groups = [[draft_group]]
-    with pytest.raises(RuntimeError, match="does not match allocated KV page size"):
-        runner._validate_draft_kernel_block_sizes()
+    assert prepare_ascend_kernel_block_sizes(kv_cache_config, [[draft_group]]) == [128]
 
 
 @pytest.mark.parametrize("is_release", [False, True])
