@@ -79,8 +79,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
-        if getattr(self, "context_kv_only", False) is not True:
-            self._lmhead_tp_validate_draft_sampling()
+        self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._draft_metadata_num_reqs: int | None = None
         self.attn_architecture: str | None = None
