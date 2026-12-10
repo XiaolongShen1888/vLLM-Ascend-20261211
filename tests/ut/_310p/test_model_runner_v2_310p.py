@@ -25,7 +25,6 @@ from vllm_ascend._310p.worker.v2.sampler import Ascend310PSampler
 from vllm_ascend._310p.worker.v2.states import Ascend310PStagedWriteTensor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes, use_draft_kernel_block_sizes
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
@@ -1452,7 +1451,7 @@ def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> No
     assert mapped.tolist() == [[6, 7, 8, 9, 10, 11, 18, 19, 20], [15, 16, 17, 24, 25, 26, 30, 31, 32]]
 
 
-def test_legacy_draft_metadata_uses_runner_kernel_block_size() -> None:
+def test_align_draft_kernel_block_sizes_rebuilds_mismatched_draft_group() -> None:
     from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
@@ -1500,26 +1499,21 @@ def test_legacy_draft_metadata_uses_runner_kernel_block_size() -> None:
         layer_names=["model.layers.draft_0.self_attn"],
         kv_cache_spec=draft_spec,
         kv_cache_group_id=0,
-        metadata_builders=[],
+        metadata_builders=[MagicMock()],
     )
     draft_vllm_config = MagicMock()
     draft_vllm_config.model_config.max_model_len = 512
     draft_vllm_config.scheduler_config.max_num_seqs = 4
     runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
     runner.speculator.attn_groups = [[draft_group]]
+    runner.speculator.attn_vllm_config = draft_vllm_config
     kv_cache_group = SimpleNamespace(
         kv_cache_spec=draft_spec,
         max_num_blocks_per_req=lambda cfg: 4,
     )
     kv_cache_config = SimpleNamespace(kv_cache_groups=[kv_cache_group])
 
-    with use_draft_kernel_block_sizes(kv_cache_config, runner.kernel_block_sizes):
-        (draft_size,) = prepare_ascend_kernel_block_sizes(kv_cache_config, [[draft_group]])
-        builder_kwargs = {} if model_runner_module.vllm_version_is("0.34.0") else {"kv_cache_group": kv_cache_group}
-        draft_group.create_metadata_builders(
-            draft_vllm_config, runner.device, kernel_block_size=draft_size, **builder_kwargs
-        )
-    runner._validate_draft_kernel_block_sizes()
+    runner._align_draft_kernel_block_sizes(kv_cache_config)
 
     assert draft_group.kernel_block_size == 64
     assert draft_group.kernel_block_table is not None
@@ -1529,7 +1523,7 @@ def test_legacy_draft_metadata_uses_runner_kernel_block_size() -> None:
     assert created_specs[0].block_size == 64
 
 
-def test_validate_draft_kernel_block_sizes_raises_on_mismatch() -> None:
+def test_align_draft_kernel_block_sizes_raises_on_unresolved_mismatch() -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.vllm_config = MagicMock()
@@ -1552,8 +1546,10 @@ def test_validate_draft_kernel_block_sizes_raises_on_mismatch() -> None:
     )
     runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
     runner.speculator.attn_groups = [[draft_group]]
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=128))])
+
     with pytest.raises(RuntimeError, match="does not match allocated KV page size"):
-        runner._validate_draft_kernel_block_sizes()
+        runner._align_draft_kernel_block_sizes(kv_cache_config)
 
 
 @pytest.mark.parametrize("is_release", [False, True])
@@ -1586,8 +1582,6 @@ def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeyp
         assert block_tables is runner.block_tables
         assert attn_groups is target_groups
         assert kwargs == ({} if is_release else {"kernel_block_sizes": [64]})
-        if is_release:
-            assert prepare_ascend_kernel_block_sizes(config, [[draft_group]]) == [64]
         runner.speculator.attn_groups = [[draft_group]]
 
     def init_draft_graph(cudagraph_mode):

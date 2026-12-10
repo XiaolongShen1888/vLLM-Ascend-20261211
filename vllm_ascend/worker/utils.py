@@ -1,6 +1,5 @@
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import replace
 
 import torch
@@ -146,20 +145,6 @@ def _group_tensor_strides(
     ]
 
 
-_draft_kernel_block_sizes: ContextVar[tuple[KVCacheConfig, Sequence[int]] | None] = ContextVar(
-    "_draft_kernel_block_sizes", default=None
-)
-
-
-@contextmanager
-def use_draft_kernel_block_sizes(kv_cache_config: KVCacheConfig, kernel_block_sizes: Sequence[int]) -> Iterator[None]:
-    token = _draft_kernel_block_sizes.set((kv_cache_config, kernel_block_sizes))
-    try:
-        yield
-    finally:
-        _draft_kernel_block_sizes.reset(token)
-
-
 def prepare_ascend_kernel_block_sizes(
     kv_cache_config: KVCacheConfig,
     attn_groups: list[list[AttentionGroup]],
@@ -182,10 +167,6 @@ def prepare_ascend_kernel_block_sizes(
     Returns:
         List of kernel block sizes for each cache group.
     """
-    draft_sizes = _draft_kernel_block_sizes.get()
-    if draft_sizes is not None and draft_sizes[0] is kv_cache_config:
-        return list(draft_sizes[1])
-
     # A QSA cache group can contain backends with different exact page sizes.
     # Pass its manager size through so each AttentionGroup can select its own.
     per_attention_groups = {
