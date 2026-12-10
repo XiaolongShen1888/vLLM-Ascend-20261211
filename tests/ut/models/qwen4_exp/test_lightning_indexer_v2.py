@@ -37,7 +37,7 @@ def selector(monkeypatch):
         out[positions < 0] = -1
 
     packing = ModuleType("vllm_ascend.ops.triton.qwen4_exp.qsa")
-    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack))
+    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack), quantize_qsa_indexer_rows=Mock())
     utilities = ModuleType("vllm.utils.torch_utils")
     utilities.__dict__.update(canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor))
     preparation = ModuleType("vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare")
@@ -58,7 +58,7 @@ def selector(monkeypatch):
     for module in (upstream, packing, utilities, preparation, capabilities):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"
-    spec = importlib.util.spec_from_file_location("qsa_liv2_contract", source)
+    spec = importlib.util.spec_from_file_location("vllm_ascend.models.qwen4_exp.qsa_liv2_contract", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -205,12 +205,27 @@ def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     )
 
 
-def test_cross_layer_prepared_inputs_are_reused(selector):
+@pytest.mark.parametrize("fp8_quantized", [False, True])
+def test_cross_layer_prepared_inputs_are_reused(selector, monkeypatch, fp8_quantized):
     module, bindings, _, _ = selector
     inputs = _inputs()
     metadata = inputs["attn_metadata"]
     metadata.qsa_num_live_tokens = inputs["query"].shape[0]
-    metadata.qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
+    schedule = torch.empty(1024, dtype=torch.int32)
+    field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+    setattr(metadata, field, schedule)
+    quant_metadata = Mock()
+    quant_indexer = Mock(return_value=(torch.zeros(6, 1, 512, dtype=torch.int32), torch.empty(0)))
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", quant_metadata, raising=False
+    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", quant_indexer, raising=False)
+    if fp8_quantized:
+        inputs["compressed_key_cache"] = (
+            inputs["compressed_key_cache"].to(torch.float8_e4m3fn),
+            torch.ones(4, 16, 1, 1),
+        )
+        inputs["query"].fill_(0)
     metadata.qsa_compressed_lengths = torch.tensor([8, 8, 0], dtype=torch.int32)
     metadata.qsa_residual_lengths = torch.tensor([1, 2, 0], dtype=torch.int32)
     metadata.qsa_cu_seqlens_q = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
@@ -220,12 +235,20 @@ def test_cross_layer_prepared_inputs_are_reused(selector):
     module.qsa_select_paged_tokens_lightning_v2(**inputs)
 
     bindings.lightning_indexer_v2_metadata.assert_not_called()
-    _, kwargs = bindings.lightning_indexer_v2.call_args
-    assert kwargs["metadata"] is metadata.qsa_lightning_v2_metadata
+    indexer = quant_indexer if fp8_quantized else bindings.lightning_indexer_v2
+    quant_metadata.assert_not_called()
+    indexer.assert_called_once()
+    args, kwargs = indexer.call_args
+    assert kwargs["metadata"] is schedule
+    if fp8_quantized:
+        bindings.lightning_indexer_v2.assert_not_called()
+        assert args[0].dtype == args[1].dtype == torch.float8_e4m3fn
+        assert kwargs["quant_mode"] == 1
+        torch.testing.assert_close(args[3], torch.ones(6, 4))
+        torch.testing.assert_close(args[4], torch.ones(4, 16, 1))
     assert kwargs["seqused_k"].data_ptr() == metadata.qsa_compressed_lengths.data_ptr()
     assert kwargs["cmp_residual_k"].data_ptr() == metadata.qsa_residual_lengths.data_ptr()
     assert kwargs["cu_seqlens_q"].data_ptr() == metadata.qsa_cu_seqlens_q.data_ptr()
-    args = bindings.lightning_indexer_v2.call_args.args
     assert args[2].data_ptr() == metadata.qsa_score_weights.data_ptr()
     # Prepared metadata/weights are reusable, but the selection output is not:
     # packing leaves row-dependent unused columns untouched.
