@@ -898,6 +898,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 self.attn_groups,
                 **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": self.kernel_block_sizes}),
             )
+            # vLLM v0.34.0 lacks the kernel_block_sizes argument and selects
+            # draft page sizes again. Remove the compatibility rebuild once
+            # all supported versions use the runner's sizes in set_attn().
             self._align_draft_kernel_block_sizes(kv_cache_config)
             metadata_groups.extend(self.speculator.attn_groups)
 
