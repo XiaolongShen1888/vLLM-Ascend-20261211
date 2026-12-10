@@ -355,6 +355,58 @@ def test_hybrid_hisparse_groups_recurrent_layers_by_resolved_device_stride():
     assert all(spec.block_size == 128 for spec in get_group_layer_layouts(indexer).values())
 
 
+@pytest.mark.parametrize(
+    "unit_width, state_kib, max_model_len, stride_kib, expected_sizes",
+    [
+        (1, 1, 131_072, 410, [5, 5, 5, 5, 4]),
+        (2, 1, 131_072, 410, [4] * 6),
+        (1, 491, 131_072, 492, [6] * 4),
+        # With a short context, reducing the Hot groups pays for the larger
+        # stride. The 1 KiB state alone cannot trigger this candidate.
+        (1, 1, 256, 492, [6] * 4),
+    ],
+)
+def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
+    unit_width, state_kib, max_model_len, stride_kib, expected_sizes
+):
+    layout = KVCacheLayout.BLHNC
+    runtime = make_hisparse_runtime(layout=layout)
+    runtime.model_config.max_model_len = max_model_len
+    sparse = sparse_attention_specs()
+    # Keep 390 KiB of native indexer pages in both cases. Each leader and
+    # its followers share one indexer and must stay in the same hot group.
+    native_indexer = replace(
+        sparse["indexer"], head_size=128 * unit_width, scale_dim=unit_width, scale_dtype=torch.bfloat16
+    )
+    layer_names = [f"main.{i}" for i in range(24)]
+    # A 491 KiB state forces a 492 KiB stride with room for a sixth MLA page.
+    specs = {"state": MambaSpec(block_size=128, shapes=((state_kib * 1024,),), dtypes=(torch.uint8,))}
+    for i, name in enumerate(layer_names):
+        leader = i % unit_width == 0
+        specs[name] = replace(sparse["main"], is_index_group_leader=leader)
+        if leader:
+            specs[f"indexer.{i}"] = native_indexer
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs(specs))
+    host, indexer, *pages, state = groups
+    assert host.host_resident and host.layer_names == layer_names
+    assert state.layer_names == ["state"]
+    assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
+    assert indexer.layer_names == [f"indexer.{i}" for i in range(0, len(layer_names), unit_width)]
+    for spec in get_group_layer_layouts(indexer).values():
+        assert spec.block_size == (spec.block_table_block_size or spec.block_size) == native_indexer.block_size
+        assert spec.page_size_bytes == native_indexer.page_size_bytes
+
+    assert _get_kv_cache_bytes_per_block(groups[1:], layout) == stride_kib * 1024
+    assert len(pages) == 2 * len(expected_sizes)
+    for suffix, role_groups in (("resident", pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
+        assert [len(group.layer_names) for group in role_groups] == expected_sizes
+        assert [name for group in role_groups for name in group.layer_names] == [
+            f"{name}.hisparse_{suffix}" for name in layer_names
+        ]
+
+
 @pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
 def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type):
     runtime = make_hisparse_runtime(model_type)
