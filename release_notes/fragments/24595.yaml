@@ -1,4 +1,0 @@
-pr: 24595
-entries:
-  - category: performance
-    text: Reduced QKV and beta packing latency during Kimi KDA decode on Ascend 950.
