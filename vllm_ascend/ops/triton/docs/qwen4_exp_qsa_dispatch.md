@@ -4,8 +4,9 @@
 
 | Request | Attention path |
 | --- | --- |
-| Prefill with a request plan | Union GBSA |
-| Decode | Standard GBSA, including decode-only graph replay |
+| BF16 prefill with a request plan | Union GBSA |
+| MXFP8 prefill on a KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
+| Direct attention, including decode-only graph replay | Standard GBSA with BF16 or [A5 MXFP8](qsa.md) inputs |
 
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
 - **Standard GBSA preparation**: `prepare_qsa_gbsa_inputs` compacts valid complete-group IDs, replicates them per KV head, and gathers the request block-table row. By default, padded group tiles of at least 32 lanes sort the valid prefix in ascending order; smaller tiles and `sort_complete_groups=False` preserve selection order. Sparse indices and counts describe complete groups only. GBSA uses `residual_block_mode=1` to include the residual tail implicitly.
@@ -15,7 +16,11 @@
 - **Multi-request batching**: Union Prefill requests with contiguous query rows can share one GBSA call. Each request forms its own groups of up to eight query rows. Unused lanes in the row map are set to `-1`.
 - **Per-layer Union preparation**: the AscendC operator `QsaUnionInputs` uses the layer's compact indices, shared visible lengths and row map to produce Union indices, block counts and the exact mask for GBSA.
 
-## Tensor ABI
+## Parameters
+
+The [GBSA input wrapper](../qwen4_exp/gbsa_input_preparation.py) takes tensors
+on one NPU and a positive integer `num_kv_heads`. The table describes the
+default per-query outputs. The optional packed layout reuses request metadata.
 
 | Tensor | Direction | Shape | Dtype/layout |
 | --- | --- | --- | --- |
@@ -24,20 +29,30 @@
 | sequence lengths | input | `[requests]` | int32/int64; packing honors the element stride |
 | token-to-request map | input | `[query_rows]` | int32/int64 |
 | block table | input | `[requests, pages]` | int32, arbitrary positive row/column stride |
+| `query_start_loc` | optional input | `[requests + 1]` | int64 cumulative offsets for packed queries |
+| `saved_row_lengths` | optional attribute | scalar | bool, defaults to False |
 | GBSA sparse indices | output | `[kv_heads, query_rows, groups]` | int32, valid prefix defined by sparse counts |
 | GBSA sparse counts | output | `[kv_heads, query_rows]` | int32, complete-group counts only |
 | effective visible lengths | output | `[query_rows]` | int32, passed to GBSA as `seqused_kv` |
 | cumulative query lengths | output | `[query_rows + 1]` | int64, one query per GBSA row |
 | per-query block table | output | `[query_rows, pages]` | same dtype as the input block table, contiguous |
 
-The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, and therefore `groups=512`.
+Without offsets, each query becomes a separate GBSA row. With offsets, the
+wrapper returns the original query boundaries and request block table.
+Normally it also returns the input sequence lengths. The single-query MXFP8
+draft path can set `saved_row_lengths=True` to keep the request table and
+write effective lengths to a separate vector of the same dtype as the input.
+This requires one query per request in request order. The caller must treat
+aliased outputs as read-only.
+
+The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, and therefore `groups=512`. Each page holds 128 tokens.
 Group IDs, tail positions, query positions and sequence lengths must fit INT32 even when their input tensors use INT64. Request IDs must address an existing request; negative indexing follows Torch semantics.
 
 The first `groups` entries in each compact row are group IDs; the final three entries are token positions, with `-1` marking unused tail slots. Let `current_visible = min(max(position + 1, 0), request_length)`. Tail slots are valid when their token positions are nonnegative and below `request_length`. If any are valid, preparation sets the effective visible length to `max(valid_tail_token + 1)`; otherwise it uses `floor(current_visible / 4) * 4`. Complete-group IDs must be nonnegative and less than `floor(effective_visible / 4)` to count as valid.
 
 Only the first `sparse_count[head, row]` output indices may be consumed. The sorting path fills the remaining entries with `-1`; the selection-order path leaves the invalid suffix unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
 
-## Tiling, specialization, and graph constraints
+## Constraints
 
 Cache-store helpers (`qsa_store_cache_rows`, key/position and packed stores, combined K/V stores, and fused K/V packing) require their flattened slot map to have element stride one. A non-unit flat view such as `slots[::2]` raises `ValueError` before any store; it is not silently copied. Negative and out-of-capacity slot values retain their masked, no-write behavior.
 
@@ -46,11 +61,12 @@ Cache-store helpers (`qsa_store_cache_rows`, key/position and packed stores, com
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.
 - The optional strided-input copy specializes on its logical `WIDTH=groups+3`, power-of-two `BLOCK`, and integer dtype. It is not launched for the normal column-contiguous decode layout. Tensor contents do not select a different launch path.
+- `REQUEST_LAYOUT` and `SAVED_ROW_LENGTHS` specialize the output writes. See the [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
 - Triton-Ascend 3.6.0.post2 only requires power-of-two `tl.arange` ranges in SIMT mode. The A3 HACC lowering used here accepts and emits the fixed 515-lane QSA packing range; a real-NPU compile/run test and TTIR are retained with validation evidence.
 
 PCP full-graph execution uses standard GBSA with its padded metadata.
 
-## Validation
+## Test cases
 
 ### Production reachability and evidence scope
 
