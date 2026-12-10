@@ -48,7 +48,7 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
     device_scores = torch.stack((scores, scores), -1).npu()[..., 1]
     storage = torch.full((rows + 2, 1, topk), -123, dtype=torch.int32, device="npu")
     result = storage[1:-1]
-    presorted = local_k == topk and (topk == 2048 or world == 1)
+    presorted = topk == 2048 and local_k <= 2048
 
     def run():
         packed = torch.cat(

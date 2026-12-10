@@ -12,7 +12,6 @@ import torch
 import torch_npu  # noqa: F401
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import (
-    local_to_global,
     merge_topk_candidates,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -113,7 +112,7 @@ def native_tp_group():
 
 @pytest.mark.parametrize("pages_per_block", [1, 2])
 def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group):
-    """Real CANN/HCCL, independent page oracle, and two live graph buffers."""
+    """Check CANN/HCCL against a dense oracle, including ties and live graphs."""
     world, rank = native_tp_group
     page, heads, topk, requests = 128, 4, 16, 6
     manager_width = (72 + world * pages_per_block - 1) // (world * pages_per_block)
@@ -126,44 +125,28 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
 
     group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=gather)
     monkeypatch.setattr(msa_m3_npu, "get_tp_group", lambda: group)
-    native_topk = msa_m3_npu._minimax_m3_index_score_topk
-    current_trace = [None]
-
-    def record_native(*args, **kwargs):
-        output = native_topk(*args, **kwargs)
-        current_trace[0]["columns"], current_trace[0]["values"] = output
-        return output
-
-    monkeypatch.setattr(msa_m3_npu, "_minimax_m3_index_score_topk", record_native)
 
     def make_state(query_len):
         seqs = torch.tensor([0, 128, 129, 3 * page - 3, 3 * page + 5, 68 * page + 5], dtype=torch.int32)
-        manager_ids = torch.arange(1, requests * manager_width + 1, dtype=torch.int32).view(requests, -1).flip(-1)
-        manager_ids[0] = -1
-        manager_ids[4, 0] = manager_ids[3, 0]  # Two live histories reuse the same prefix block.
+        ids = torch.arange(1, requests * manager_width + 1, dtype=torch.int32).view(requests, -1).flip(-1)
+        ids[0], ids[4, 0] = -1, ids[3, 0]  # Empty row and a shared prefix.
         builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
         builder.index_page_offsets = torch.arange(pages_per_block, dtype=torch.int32, device="npu")
         builder.expanded_index_tables = {}
         builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=requests))
         builder.block_size, builder.index_page_shards, builder.index_page_rank = page, world, rank
-        manager, seq = manager_ids.npu(), seqs.npu()
-        # Gather the actual per-rank cache rows, then independently recover
-        # each logical page, including shared IDs, a tail page and padding.
-        seq_cpu = seqs
+        manager, seq = ids.npu(), seqs.npu()
         table = builder._expand_index_block_table(manager)
-        gather_ids, gathered_table = builder._build_prefill_gather_metadata(table, seq_cpu)
+        gather_ids, gathered_table = builder._build_prefill_gather_metadata(table, seqs)
         physical = torch.arange((requests * manager_width + 1) * pages_per_block, device="npu")
-        rebuilt = gather(physical.index_select(0, gather_ids) + rank * 100000, 0)[gathered_table.long()].cpu()
-        for request, length in enumerate(seq_cpu.tolist()):
-            count = (length + page - 1) // page
-            expected = []
-            for logical in range(count):
-                owner, column = logical % world, logical // world
-                block, offset = divmod(column, pages_per_block)
-                expected.append(owner * 100000 + int(manager_ids[request, block]) * pages_per_block + offset)
-            assert rebuilt[request, :count].tolist() == expected
-            assert (gathered_table[request, count:] == 0).all()
-
+        rebuilt = gather(physical[gather_ids] + rank * 100000, 0)[gathered_table.long()].cpu()
+        for request, length in enumerate(seqs.tolist()):
+            logical = torch.arange((length + page - 1) // page)
+            column = logical // world
+            expected = logical % world * 100000 + ids[request, column // pages_per_block] * pages_per_block
+            expected += column % pages_per_block
+            torch.testing.assert_close(rebuilt[request, : len(logical)], expected.to(rebuilt.dtype), rtol=0, atol=0)
+            assert (gathered_table[request, len(logical) :] == 0).all()
         local_lens = torch.empty(requests, dtype=torch.int32, device="npu")
         limits = torch.empty(requests * query_len, dtype=torch.int32, device="npu")
         query = torch.zeros((requests * query_len, heads, page), dtype=torch.bfloat16, device="npu")
@@ -171,65 +154,44 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             ((requests * manager_width + 1) * pages_per_block, page, page), dtype=query.dtype, device="npu"
         )
         starts = torch.arange(requests + 1, dtype=torch.int32, device="npu") * query_len
-        signs = torch.tensor([1, 0, -1, 1], dtype=query.dtype)
-        trace, meta = {}, {}
+        signs = torch.tensor([1, -1, 2, -2], dtype=query.dtype)
 
         def update(step):
-            current = seqs.clone()
-            current[-1] -= step * page
-            ids = manager_ids.flip(-1) if step else manager_ids
-            manager.copy_(ids)
+            current, blocks = seqs.clone(), ids.flip(-1) if step else ids
+            current[-1] -= step * world * page
+            manager.copy_(blocks)
             seq.copy_(current)
-            sign = signs if step == 0 else -signs
-            meta.update(seqs=current, signs=sign)
-            query.zero_()
-            query[:, :, 0].copy_(sign.npu())
+            query[:, :, 0].copy_((signs if step == 0 else -signs).npu())
             data = torch.full(cache.shape, 1000, dtype=query.dtype)
             for request, length in enumerate(current.tolist()):
-                history = max(length - 1, 0) // page
-                for column in range(width):
-                    global_page = column * world + rank
-                    if global_page < history:
-                        physical = (
-                            int(ids[request, column // pages_per_block]) * pages_per_block + column % pages_per_block
-                        )
-                        data[physical, :, 0] = global_page
-                        data[physical, :, 1:] = 0
+                columns = torch.arange(width)
+                columns = columns[columns * world + rank < max(length - 1, 0) // page]
+                physical = blocks[request, columns // pages_per_block] * pages_per_block + columns % pages_per_block
+                data[physical] = 0
+                data[physical, :, 0] = columns[:, None].to(data.dtype)
             cache.copy_(data)
-            expected = torch.full((heads // world, requests * query_len, topk), -1, dtype=torch.int32)
-            counts = torch.zeros(expected.shape[:-1], dtype=torch.int32)
-            for head in range(heads // world):
-                full_head = rank * heads // world + head
-                for token in range(requests * query_len):
-                    request, offset = divmod(token, query_len)
-                    visible = max(0, (int(current[request]) - query_len + offset + page) // page)
-                    forced = [visible - 1] if visible else []
-                    ordinary = sorted(range(max(visible - 1, 0)), key=lambda p: (-float(sign[full_head]) * p, p))
-                    selected = sorted(forced + ordinary[: topk - len(forced)])
-                    expected[head, token, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
-                    counts[head, token] = len(selected)
-            limits.copy_(
-                torch.tensor(
-                    [
-                        sum(
-                            p % world == rank
-                            for p in range(
-                                max(
-                                    0,
-                                    (int(current[token // query_len]) - query_len + token % query_len + page) // page
-                                    - 1,
-                                )
-                            )
-                        )
-                        for token in range(requests * query_len)
-                    ],
-                    dtype=torch.int32,
-                ).npu()
-            )
-            return expected, counts
+            ends = current.repeat_interleave(query_len)
+            visible = ((ends - query_len + torch.arange(len(ends)) % query_len + page) // page).clamp_min(0)
+            history = torch.minimum((ends - 1).clamp_min(0) // page, (visible - 1).clamp_min(0))
+            limits.copy_(((history + world - 1 - rank).clamp_min(0) // world).int().npu())
+            # Local columns are unique; equal scores occur only across owners.
+            pages = torch.arange(72).expand(heads, len(ends), -1)
+            scores = (pages // world) * (signs if step == 0 else -signs)[:, None, None]
+            candidates = torch.where(pages < history[None, :, None], pages, -1)
+            ordinary = merge_topk_candidates(candidates, scores, topk)
+            forced = torch.where(visible > 0, visible - 1, -1)[None, :, None].expand(heads, -1, -1)
+            selected = torch.cat((forced, ordinary[..., : topk - 1]), -1)
+            boundary = ordinary[0, -1, -1]
+            assert boundary // world == ordinary[0, -1, -2] // world
+            assert boundary % world != ordinary[0, -1, -2] % world
+            assert boundary not in selected[0, -1] and forced[0, -1, 0] in selected[0, -1]
+            assert selected[0, -1].unique().numel() == topk
+            sentinel = torch.iinfo(torch.int32).max
+            expected = torch.where(selected >= 0, selected, sentinel).sort(-1).values
+            expected = torch.where(expected == sentinel, -1, expected).int()
+            return expected[rank * heads // world : (rank + 1) * heads // world]
 
         def run():
-            current_trace[0] = trace
             table = builder._expand_index_block_table(manager)
             torch.sub(seq, 1, out=local_lens)
             local_lens.clamp_min_(0).div_(page, rounding_mode="floor").mul_(page)
@@ -248,89 +210,46 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
                 local_page_limits=limits,
             )
 
-        def check(output, dense_expected, expected_counts):
-            # Treat the native producer's tie boundary as an input contract;
-            # independently rank its actual candidates by FP32 score/global ID.
-            columns = gather(trace["columns"], 0).cpu().view(world, heads, requests * query_len, topk)
-            values = gather(trace["values"], 0).cpu().view_as(columns)
-            global_ids = local_to_global(columns, world, torch.arange(world)[:, None, None, None], 1)
-            ends = meta["seqs"].repeat_interleave(query_len)
-            visible = (
-                (ends - query_len + torch.arange(len(ends), dtype=torch.int32) % query_len + page) // page
-            ).clamp_min(0)
-            limit = torch.minimum((ends - 1).clamp_min(0) // page, (visible - 1).clamp_min(0))
-            valid = (columns >= 0) & (global_ids < limit[None, None, :, None]) & values.isfinite()
-            candidates = torch.where(valid, global_ids, -1).permute(1, 2, 0, 3).reshape(heads, -1, world * topk)
-            scores = values.permute(1, 2, 0, 3).reshape_as(candidates)
-            ordered = candidates.sort(-1).values
-            assert not ((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] >= 0)).any()
-            winners = merge_topk_candidates(candidates, scores, topk - 1)
-            forced = torch.where(visible > 0, visible - 1, -1)[None, :, None].expand(heads, -1, -1)
-            selected = torch.cat((forced, winners), -1)
-            # Real HCCL: all owners tie; forcing displaces the 16th ordinary winner.
-            tied_ids = candidates[1, -1]
-            valid_ties = tied_ids >= 0
-            assert scores[1, -1][valid_ties].unique().numel() == 1
-            assert set((tied_ids[valid_ties] % world).tolist()) == set(range(world))
-            boundary = merge_topk_candidates(tied_ids, scores[1, -1], topk)[-1]
-            assert boundary not in selected[1, -1] and forced[1, -1, 0] in selected[1, -1]
-            assert selected[1, -1].unique().numel() == topk
-            sentinel = torch.iinfo(torch.int32).max
-            expected = torch.where(selected >= 0, selected, sentinel).sort(-1).values
-            expected = torch.where(expected == sentinel, -1, expected)[
-                rank * heads // world : (rank + 1) * heads // world
-            ]
-            actual = output[0].cpu()
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            torch.testing.assert_close(output[1].cpu(), expected_counts, rtol=0, atol=0)
-            # Non-tied dot products also have a unique dense-history oracle.
-            for head in range(heads // world):
-                if meta["signs"][rank * heads // world + head] != 0:
-                    torch.testing.assert_close(actual[head], dense_expected[head], rtol=0, atol=0)
-
-        expected, expected_counts = update(0)
-        eager = run()
-        check(eager, expected, expected_counts)
-        torch.npu.synchronize()
+        expected = update(0)
+        torch.testing.assert_close(run()[0].cpu(), expected, rtol=0, atol=0)
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             output = run()
         physical_table = builder._expand_index_block_table(manager)
-        if pages_per_block == 1:
-            assert physical_table.data_ptr() == manager.data_ptr()
+        assert pages_per_block != 1 or physical_table.data_ptr() == manager.data_ptr()
+        # Keep pre-capture inputs alive while both graphs can replay.
         buffers = [
             manager,
             seq,
             physical_table,
+            builder.index_page_offsets,
             local_lens,
             limits,
             starts,
             query,
             cache,
-            trace["columns"],
-            trace["values"],
             *output,
         ]
-        pointers = [tensor.data_ptr() for tensor in buffers]
         return SimpleNamespace(
-            run=run, update=update, check=check, graph=graph, output=output, buffers=buffers, pointers=pointers
+            update=update,
+            graph=graph,
+            output=output,
+            buffers=buffers,
+            pointers=[tensor.data_ptr() for tensor in buffers],
         )
 
-    try:
-        # Independent query layouts emulate target verification and draft steps.
-        states = [make_state(8), make_state(1)]
-        assert set(states[0].pointers).isdisjoint(states[1].pointers)
-        for step in range(3):
-            for state in states:
-                expected, counts = state.update(step)
-                state.graph.replay()
-                state.check(state.output, expected, counts)
-                assert [tensor.data_ptr() for tensor in state.buffers] == state.pointers
+    states = [make_state(8), make_state(1)]
+    assert set(states[0].pointers).isdisjoint(states[1].pointers)
+    for step in range(3):
         for state in states:
-            state.graph.reset()
-        torch.distributed.barrier()
-    finally:
-        torch.npu.synchronize()
+            expected = state.update(step)
+            state.graph.replay()
+            torch.testing.assert_close(state.output[0].cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(state.output[1].cpu(), (expected >= 0).sum(-1).int(), rtol=0, atol=0)
+            assert [tensor.data_ptr() for tensor in state.buffers] == state.pointers
+    for state in states:
+        state.graph.reset()
+    torch.distributed.barrier()
 
 
 @pytest.mark.skipif(

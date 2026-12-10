@@ -425,7 +425,7 @@ def _index_topk_sorted_postprocess_kernel(
     ti_in_ptr,
     ti_out_ptr,
     select_num_idx_ptr,
-    seq_lens_ptr,
+    seq_lens,
     total_q,
     decode_query_len,
     stride_seq,
@@ -450,7 +450,7 @@ def _index_topk_sorted_postprocess_kernel(
     cols = tl.arange(0, TILE)
     request = rows // decode_query_len
     offset = rows % decode_query_len
-    seq_len = tl.load(seq_lens_ptr + request * stride_seq, rows < total_q, other=0)
+    seq_len = tl.load(seq_lens + request * stride_seq, rows < total_q, other=0)
     kv_len = tl.maximum(seq_len - decode_query_len + offset + 1, 0)
     num_blocks = (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     mask = (rows[:, None] < total_q) & (cols[None, :] < TOPK)
@@ -800,7 +800,7 @@ def minimax_m3_index_topk(
     return topk_idx
 
 
-def decode_index_postprocess_sorted(
+def _decode_index_postprocess_sorted(
     raw: torch.Tensor,
     seq_lens: torch.Tensor,
     indices: torch.Tensor,
@@ -810,13 +810,10 @@ def decode_index_postprocess_sorted(
     init_blocks: int = 0,
     local_blocks: int = 0,
 ) -> None:
-    """Write sorted INT32 IDs/counts into the caller's disjoint NPU buffers.
+    """Order valid block IDs in one kernel, preserving output-buffer strides.
 
-    ``raw`` is INT32/INT64 [H, B*Q, K]; ``seq_lens`` is INT32/INT64 [B]
-    including Q query tokens. Outputs have shapes [H, B*Q, K] and [H, B*Q].
-    Indexer CP supplies contiguous outputs; legacy callers keep their existing
-    stride contract. Producers bound IDs below 2**24 and exclude forced pages
-    from ordinary candidates. Read-only inputs may be strided.
+    Indexer CP inserts forced pages ahead of ordinary winners, which
+    must exclude those pages. Caller-owned outputs retain their storage.
     """
     heads, tokens, topk = raw.shape
     if not tokens:
@@ -967,7 +964,7 @@ def minimax_m3_index_decode(
         device=idx_q.device,
     )
     if sort_indices:
-        decode_index_postprocess_sorted(topk_idx_raw, seq_lens, topk_idx, select_num_idx, decode_query_len)
+        _decode_index_postprocess_sorted(topk_idx_raw, seq_lens, topk_idx, select_num_idx, decode_query_len)
         return topk_idx, select_num_idx
     _index_topk_postprocess_kernel[(batch, num_idx_heads)](
         topk_idx_raw,

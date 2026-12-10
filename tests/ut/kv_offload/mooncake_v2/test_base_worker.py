@@ -96,7 +96,6 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0", "layer.1"], kv_cache_spec=uniform)]
     )
 
-    worker.vllm_config = SimpleNamespace(attention_config=None)
     worker._build_kv_cache_spec_mappings()
 
     assert worker.kv_cache_specs == [full, sliding]
@@ -868,7 +867,7 @@ def test_worker_qos_at_engine_initialization(monkeypatch, is_producer, extra, ex
         return global_te.get_transfer_engine.return_value
 
     global_te.get_transfer_engine.side_effect = get_engine
-    MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1, kv_cache_groups=[]))
+    MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1))
     global_te.get_transfer_engine.assert_called_once()
 
 
@@ -881,9 +880,7 @@ def test_dp_workers_publish_distinct_handshake_ports(monkeypatch, independent_dp
         config.parallel_config.data_parallel_rank = 0 if independent_dp else dp_index
         config.parallel_config.data_parallel_index = dp_index
         config.parallel_config.data_parallel_size_local = 1 if independent_dp else 2
-        worker = MooncakeBaseConnectorWorker(
-            config, f"engine-{dp_index}", SimpleNamespace(num_blocks=1, kv_cache_groups=[])
-        )
+        worker = MooncakeBaseConnectorWorker(config, f"engine-{dp_index}", SimpleNamespace(num_blocks=1))
         ports.append(worker.handshake_port)
     assert len(set(ports)) == 2
 
@@ -909,7 +906,7 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = make_worker_config()
-    kv_cache_config = SimpleNamespace(num_blocks=32, kv_cache_groups=[])
+    kv_cache_config = SimpleNamespace(num_blocks=32)
     global_te, tp_group = patch_worker_runtime(monkeypatch)
 
     worker = MooncakeBaseConnectorWorker(config, "engine-d", kv_cache_config)  # type: ignore[arg-type]
@@ -946,7 +943,7 @@ def test_base_worker_rejects_invalid_transfer_roles(
     config = make_worker_config(is_consumer=is_consumer, is_producer=is_producer)
 
     with pytest.raises(ValueError, match="exactly one KV transfer role"):
-        MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1, kv_cache_groups=[]))  # type: ignore[arg-type]
+        MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1))  # type: ignore[arg-type]
 
 
 def test_base_worker_requires_local_dp_rank(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -954,14 +951,14 @@ def test_base_worker_requires_local_dp_rank(monkeypatch: pytest.MonkeyPatch) -> 
     patch_worker_runtime(monkeypatch)
 
     with pytest.raises(ValueError, match="requires a local DP rank"):
-        MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1, kv_cache_groups=[]))  # type: ignore[arg-type]
+        MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1))  # type: ignore[arg-type]
 
 
 def test_base_worker_accepts_consumer_pcp(monkeypatch: pytest.MonkeyPatch) -> None:
     config = make_worker_config()
     patch_worker_runtime(monkeypatch, pcp_size=2)
 
-    worker = MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1, kv_cache_groups=[]))  # type: ignore[arg-type]
+    worker = MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1))  # type: ignore[arg-type]
 
     assert worker.pcp_size == 2
 
@@ -970,7 +967,7 @@ def test_base_worker_accepts_producer_pcp(monkeypatch: pytest.MonkeyPatch) -> No
     config = make_worker_config(is_consumer=False, is_producer=True)
     patch_worker_runtime(monkeypatch, pcp_size=2)
 
-    worker = MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1, kv_cache_groups=[]))  # type: ignore[arg-type]
+    worker = MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1))  # type: ignore[arg-type]
 
     assert worker.pcp_size == 2
     assert worker.max_device_id == 48

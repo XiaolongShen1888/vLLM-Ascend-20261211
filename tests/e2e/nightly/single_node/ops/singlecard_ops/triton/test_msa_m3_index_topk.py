@@ -11,7 +11,7 @@ from vllm.triton_utils import triton
 import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.device.device_config import check_ascend_device_type, is_950
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import (
-    decode_index_postprocess_sorted,
+    _decode_index_postprocess_sorted,
 )
 
 
@@ -43,7 +43,7 @@ def _inputs(heads, query_len, topk, lengths):
 
 
 def _launch(raw, lengths, output, counts, query_len):
-    decode_index_postprocess_sorted(raw, lengths, output, counts, query_len)
+    _decode_index_postprocess_sorted(raw, lengths, output, counts, query_len)
 
 
 @pytest.mark.parametrize("heads", [1, 4])

@@ -84,10 +84,34 @@ def get_indexer_cp_size(vllm_config: VllmConfig) -> int:
     """Return the Indexer CP width; model initialization validates its layout."""
     if not getattr(vllm_config.attention_config, "indexer_decode_cp", False):
         return 1
-    tp_size = vllm_config.parallel_config.tensor_parallel_size
-    if tp_size not in (2, 4):
-        raise ValueError(f"MiniMax indexer_decode_cp requires TP2 or TP4; got TP{tp_size}.")
-    return tp_size
+    return vllm_config.parallel_config.tensor_parallel_size
+
+
+def _validate_indexer_cp_config(vllm_config: VllmConfig) -> None:
+    """Validate the initial layout once, before KV planning changes its span."""
+    if not getattr(vllm_config.attention_config, "indexer_decode_cp", False):
+        return
+    # Import lazily because the model imports the indexer definitions here.
+    from vllm_ascend.models.minimax_m3.minimax_m3 import _get_text_config, _sparse_attention_layer_ids
+
+    config = _get_text_config(vllm_config)
+    parallel = vllm_config.parallel_config
+    if parallel.tensor_parallel_size not in (2, 4):
+        raise ValueError(f"MiniMax indexer_decode_cp requires TP2 or TP4; got TP{parallel.tensor_parallel_size}.")
+    sparse = getattr(config, "sparse_attention_config", None) or {}
+    index_heads = sparse.get("sparse_num_index_heads", 1) if sparse else config.index_n_heads
+    if index_heads != 4 or _sparse_attention_layer_ids(config) != set(range(config.num_hidden_layers)):
+        raise ValueError("MiniMax indexer_decode_cp requires an all-MSA model with four index heads.")
+    if (
+        vllm_config.cache_config.block_size != _MSA_INDEX_BLOCK_SIZE
+        or parallel.cp_kv_cache_interleave_size != _MSA_INDEX_BLOCK_SIZE
+    ):
+        raise ValueError("MiniMax indexer_decode_cp requires --block-size 128 and --cp-kv-cache-interleave-size 128.")
+    if parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
+        raise ValueError("MiniMax indexer_decode_cp requires ordinary attention DCP=1 and PCP=1.")
+    transfer = vllm_config.kv_transfer_config
+    if transfer and transfer.is_kv_producer and not transfer.is_kv_consumer:
+        raise ValueError("Disable MiniMax indexer_decode_cp on a dedicated prefill producer.")
 
 
 @lru_cache

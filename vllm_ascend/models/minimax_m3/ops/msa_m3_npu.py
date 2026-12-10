@@ -13,7 +13,7 @@ from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
-from vllm_ascend.ops.triton.msa.msa_m3_index_topk import decode_index_postprocess_sorted
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted
 from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
 
 _MSA_INDEX_BLOCK_SIZE = 128
@@ -648,7 +648,7 @@ def minimax_m3_index_decode_sharded(
     ).view(local_heads, tokens, topk)
     indices = torch.empty_like(winners, dtype=torch.int32)
     counts = torch.empty(winners.shape[:-1], dtype=torch.int32, device=winners.device)
-    decode_index_postprocess_sorted(
+    _decode_index_postprocess_sorted(
         winners, seq_lens, indices, counts, decode_query_len, init_blocks=init_blocks, local_blocks=local_blocks
     )
     return indices, counts

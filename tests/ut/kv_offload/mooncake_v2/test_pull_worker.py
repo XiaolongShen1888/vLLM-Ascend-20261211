@@ -61,7 +61,7 @@ def _flatten_chunks(
     )
 
 
-def make_thread(*, thread_cls=MooncakePullRecvingThread, dcp_size=1, **overrides: object) -> MooncakePullRecvingThread:
+def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
     thread.remote_metadata_lock = threading.Lock()
@@ -74,7 +74,7 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, dcp_size=1, **overrides
     thread.pcp_rank = 0
     thread.pcp_size = 1
     thread.dcp_rank = 0
-    thread.dcp_size = dcp_size
+    thread.dcp_size = 1
     thread.num_key_value_heads = 0
     thread.num_speculative_tokens = 0
     thread.layer_names = ["model.layers.0.self_attn"]
@@ -532,8 +532,7 @@ def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
             dcp_rank=0,
             vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)),
         )
-        for component in range(3):
-            is_index = component == 2
+        for is_index in (False, True):
             shards = tp if is_index and local_on else 1
             remote_shards = tp if is_index and remote_on else 1
             spec = (
@@ -545,7 +544,7 @@ def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
             assert thread._get_attention_dcp_sizes(spec, 0, remote) == (shards, remote_shards)
             block_ids = index_ids if is_index else main_ids
             scale = span // (128 * shards)
-            values = positions + 10000 * (component + 1) + (0 if is_index else rank)
+            values = positions + 10000 * (1 + is_index) + (0 if is_index else rank)
             valid = positions < history
             sources = []
             for remote_rank in range(tp):
