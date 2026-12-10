@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
@@ -29,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
     get_shared_kv_cache_layers,
     init_attn_backend,
@@ -890,18 +890,30 @@ class NPUModelRunner310V2(NPUModelRunner):
         check_attention_cp_compatibility(self.vllm_config)
         metadata_groups = list(self.attn_groups)
         if isinstance(self.speculator, DraftModelSpeculator):
-            self.speculator.set_attn(
-                self.model_state,
-                self.kv_cache_config,
-                self.block_tables,
-                self.input_buffers,
-                self.attn_groups,
-                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": self.kernel_block_sizes}),
-            )
-            # vLLM v0.34.0 lacks the kernel_block_sizes argument and selects
-            # draft page sizes again. Remove the compatibility rebuild once
-            # all supported versions use the runner's sizes in set_attn().
-            self._align_draft_kernel_block_sizes(kv_cache_config)
+            legacy_draft_init = vllm_version_is("0.34.0")
+            original_prepare = attn_utils.prepare_kernel_block_sizes
+
+            def prepare_draft_kernel_block_sizes(config, groups):
+                if config is kv_cache_config:
+                    return self.kernel_block_sizes
+                return original_prepare(config, groups)
+
+            # v0.34.0 selects sizes from draft layers alone. Reuse the runner's
+            # allocation sizes before the first draft metadata builders are built.
+            if legacy_draft_init:
+                attn_utils.prepare_kernel_block_sizes = prepare_draft_kernel_block_sizes
+            try:
+                self.speculator.set_attn(
+                    self.model_state,
+                    kv_cache_config,
+                    self.block_tables,
+                    self.input_buffers,
+                    self.attn_groups,
+                    **({} if legacy_draft_init else {"kernel_block_sizes": self.kernel_block_sizes}),
+                )
+            finally:
+                if legacy_draft_init:
+                    attn_utils.prepare_kernel_block_sizes = original_prepare
             metadata_groups.extend(self.speculator.attn_groups)
 
         _initialize_310p_kernel_block_table_buffers(
@@ -942,69 +954,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         return bool(
             kv_cache_config.has_mamba_layers and uses_eagle_speculator and spec_config.num_speculative_tokens > 1
         )
-
-    @staticmethod
-    def _effective_kernel_block_size(group: Any, fallback_block_sizes: Sequence[int] | None = None) -> int:
-        kernel_block_size = getattr(group, "kernel_block_size", None)
-        if kernel_block_size is not None:
-            return int(kernel_block_size)
-        if fallback_block_sizes is not None:
-            group_id = getattr(group, "kv_cache_group_id", None)
-            if isinstance(group_id, int) and 0 <= group_id < len(fallback_block_sizes):
-                return int(fallback_block_sizes[group_id])
-        return int(group.kv_cache_spec.block_size)
-
-    def _align_draft_kernel_block_sizes(self, kv_cache_config: KVCacheConfig) -> None:
-        """Keep draft AttentionGroups aligned with the allocated layer KV page size."""
-        if not isinstance(self.speculator, DraftModelSpeculator):
-            return
-        allocated_by_layer: dict[str, int] = {}
-        for groups in self.attn_groups:
-            for group in groups:
-                layer_names = getattr(group, "layer_names", None)
-                if not layer_names:
-                    continue
-                allocated_size = self._effective_kernel_block_size(group, self.kernel_block_sizes)
-                for layer_name in layer_names:
-                    allocated_by_layer[layer_name] = allocated_size
-
-        draft_vllm_config = getattr(self.speculator, "attn_vllm_config", self.vllm_config)
-        for groups in self.speculator.attn_groups:
-            for draft_group in groups:
-                layer_names = getattr(draft_group, "layer_names", None)
-                if not layer_names:
-                    continue
-                expected_sizes = {allocated_by_layer[name] for name in layer_names if name in allocated_by_layer}
-                if not expected_sizes:
-                    continue
-                if len(expected_sizes) > 1:
-                    raise RuntimeError(
-                        f"310P draft AttentionGroup spans layers with mismatched KV page sizes: "
-                        f"layers={layer_names}, sizes={sorted(expected_sizes)}."
-                    )
-                expected_size = next(iter(expected_sizes))
-                actual_size = self._effective_kernel_block_size(draft_group)
-                if actual_size != expected_size and hasattr(draft_group, "create_metadata_builders"):
-                    draft_group.kernel_block_size = None
-                    draft_group.kernel_block_table = None
-                    draft_group.kernel_block_offsets = None
-                    builder_kwargs: dict[str, Any] = {
-                        "vllm_config": draft_vllm_config,
-                        "device": self.device,
-                        "kernel_block_size": expected_size,
-                        "num_metadata_builders": len(getattr(draft_group, "metadata_builders", ())),
-                    }
-                    if "kv_cache_group" in inspect.signature(draft_group.create_metadata_builders).parameters:
-                        builder_kwargs["kv_cache_group"] = kv_cache_config.kv_cache_groups[
-                            draft_group.kv_cache_group_id
-                        ]
-                    draft_group.create_metadata_builders(**builder_kwargs)
-                    actual_size = self._effective_kernel_block_size(draft_group)
-                if actual_size != expected_size:
-                    raise RuntimeError(
-                        f"310P draft AttentionGroup kernel_block_size ({actual_size}) does not match "
-                        f"allocated KV page size ({expected_size}) for layers {layer_names}."
-                    )
 
     def _init_kv_zero_meta(self) -> None:
         self.kv_block_zeroer = AscendKVBlockZeroer310V2(self.device, is_pin_memory_available())
