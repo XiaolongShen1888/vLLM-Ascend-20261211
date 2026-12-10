@@ -97,6 +97,7 @@ from vllm_ascend.core.kv_cache_placement import (
     register_kvpp_draft_layers,
 )
 from vllm_ascend.cpu_binding import bind_cpus
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
@@ -198,6 +199,9 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
 
 
 class NPUWorker(GPUWorker):
+    # A weights-only wake can leave bound KV views pointing at unmapped memory.
+    _kv_cache_suspended = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -408,6 +412,7 @@ class NPUWorker(GPUWorker):
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
         backend.suspend(discardable)
+        self._kv_cache_suspended = True
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
         used_bytes = total - free_bytes_after_sleep
@@ -436,17 +441,20 @@ class NPUWorker(GPUWorker):
                 drain()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
+        if wake_weights and isinstance(self.model_runner, NPUModelRunner):
+            self.model_runner.restore_c8_mxfp_scale_weights()
         if tags is None or "kv_cache" in tags:
-            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
             if isinstance(self.model_runner, NPUModelRunner):
                 self.model_runner.restore_c8_mxfp_v_scale_caches()
+            self._kv_cache_suspended = False
             # Reverse the sleep/discard unregister order (and match future
             # super().wake_up() in RFC #22572 P6): restore KV connector caches
             # before re-registering Mooncake buffers.
@@ -476,6 +484,8 @@ class NPUWorker(GPUWorker):
             self.synchronize_device()
             global_te.unregister_buffer()
         super().discard(tags)
+        if "kv_cache" in tags:
+            self._kv_cache_suspended = True
 
     def _check_nz_disabled(self) -> None:
         if get_ascend_config().weight_nz_mode:
@@ -613,6 +623,18 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+
+        # TODO: remove once the Step-3.7-Flash performance regression caused by
+        # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
+        # A5 (12% on 950PR, 20% on 950DT) because that recipe keeps the
+        # non-expert linears in fp32; A2/A3 keep their default dispatch.
+        # Never override an explicit user configuration: apply only when
+        # neither cube_math_type nor allow_hf32 has been set.
+        if is_950() and torch.npu.matmul.cube_math_type is None and not torch.npu.matmul.allow_hf32:
+            # KEEP_DTYPE selects the cube implementation for fp32/ND matmul
+            # while keeping fp32 inputs (no hf32 downcast).
+            torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+            logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
 
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
@@ -1132,6 +1154,17 @@ class NPUWorker(GPUWorker):
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
 
+        if not self.model_runner.is_pooling_model:
+            # Warm up sampler buffers at max batch after capture_model() empty_cache (vllm#62560).
+            max_num_reqs = min(
+                self.scheduler_config.max_num_seqs,
+                self.scheduler_config.max_num_batched_tokens,
+            )
+            _, sample_hidden_states = self.model_runner._dummy_run(num_tokens=max_num_reqs, skip_eplb=True)
+            if get_pp_group().is_last_rank:
+                self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
+            del sample_hidden_states
+
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
@@ -1538,9 +1571,15 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
         if isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies()
+            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if vllm_version_is("0.34.0"):
+            # This release predates WeightReloadValidator in the upstream loader.
+            for module in self.model_runner.get_model().modules():
+                validate = getattr(module, "validate_weight_reload", None)
+                if validate is not None:
+                    validate()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
