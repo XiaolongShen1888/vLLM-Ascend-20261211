@@ -53,11 +53,7 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
 
 
 def can_fuse_qsa_qkv_indexer_projection(main, side) -> bool:
-    """Keep PR17's widened weight layout limited to its validated INT8 ABI.
-
-    MXFP8 may reuse an activation packet but retains separate projections;
-    sharing activation quantization does not prove stacked weight compatibility.
-    """
+    """Check whether INT8 QKV and indexer projections can be merged."""
     return (
         can_reuse_qsa_dynamic_quant(main, side)
         and type(main.quant_method.quant_method) is AscendW8A8DynamicLinearMethod
