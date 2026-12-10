@@ -1476,7 +1476,7 @@ def test_draft_metadata_uses_runner_kernel_block_size(monkeypatch) -> None:
 
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
-        parallel_config=SimpleNamespace(use_ubatching=False),
+        parallel_config=SimpleNamespace(use_ubatching=False, decode_context_parallel_size=1),
         model_config=SimpleNamespace(max_model_len=512),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
