@@ -660,6 +660,19 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+P_IP="<PREFILL_IP>"
+D_IP="<DECODE_IP>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --prefill "${P_IP}:30060" \
+    --decode "${D_IP}:30050"
+```
+
 Send client requests to `http://<LOCAL_SERVICE_IP>:8000`.
 
 **Key parameters for PD disaggregation:**
@@ -928,6 +941,19 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+P_IP="<PREFILL_IP>"
+D_IP="<DECODE_IP>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --prefill "${P_IP}:30060" \
+    --decode "${D_IP}:30050"
+```
+
 Send client requests to `http://<P_HIGH_SPEED_SERVICE_IP>:8000`. Before testing generation, check the P endpoint, D endpoint, and proxy health as described in [Section 6](#6-functional-verification).
 
 #### 5.5.4 C8 Accuracy and Compatibility Requirements
@@ -1126,6 +1152,19 @@ python3 load_balance_proxy_server_example.py \
   --decoder-ports 30050 \
   --host "${PREFILL_HOST}" \
   --port 8000
+```
+
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+P_IP="<PREFILL_IP>"
+D_IP="<DECODE_IP>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --prefill "${P_IP}:30060" \
+    --decode "${D_IP}:30050"
 ```
 
 Send client requests to `http://<PREFILL_NODE_IP>:8000`. Use the Decode HTTP port `30050`, not the DP RPC port `6884`.

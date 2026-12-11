@@ -786,6 +786,19 @@ For DP>1, the launcher executes the role script without filtering.
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     **Key Parameter Descriptions**
 
     - `--data-parallel-size`, `--tensor-parallel-size`, and
@@ -1052,6 +1065,19 @@ For DP>1, the launcher executes the role script without filtering.
       --prefiller-ports $(seq "$P_PORT0" $((P_PORT0 + P_N - 1))) \
       --decoder-hosts $(printf "$D_IP %.0s" $(seq 1 "$D_N")) \
       --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_NODE_IP>"
+    D_IP="<DECODE_NODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8081 \
+        --prefill "${P_IP}:9081" \
+        --decode "${D_IP}:9900,9901,9902,9903,9904,9905,9906,9907,9908,9909,9910,9911,9912,9913,9914,9915"
     ```
 
     **Key Parameter Descriptions**
@@ -1434,6 +1460,20 @@ For DP>1, the launcher executes the role script without filtering.
       --prefiller-ports 9081 \
       --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
       --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8081 \
+        --prefill "${P0_IP}:9081" \
+        --decode "${D0_IP}:9900,9901,9902,9903;${D1_IP}:9900,9901,9902,9903"
     ```
 
     ##### Key parameter differences from the A3 series layout

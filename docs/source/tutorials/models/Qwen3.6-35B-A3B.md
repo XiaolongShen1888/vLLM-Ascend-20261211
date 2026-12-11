@@ -531,6 +531,19 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+P_IP="<PREFILL_IP>"
+D_IP="<DECODE_IP>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --prefill "${P_IP}:30060" \
+    --decode "${D_IP}:30050"
+```
+
 Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
 
 Check all three HTTP endpoints, then send a generation request through the proxy:
@@ -797,6 +810,19 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --decoder-ports 30050 \
       --host "$LOCAL_SERVICE_IP" \
       --port 8000
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P_IP}:30060" \
+        --decode "${D_IP}:30050"
     ```
 
     Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
