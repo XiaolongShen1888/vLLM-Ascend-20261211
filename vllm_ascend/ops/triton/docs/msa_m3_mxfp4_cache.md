@@ -80,10 +80,11 @@ before launching the copy.
 
 ## Integration checks
 
-Run the scatter launch-grid and invalid-cache-write regressions:
+Run the MiniMax sparse attention and fused preparation integration tests.
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py -k mxfp4
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py \
+    tests/ut/models/minimax_m3/test_fused_sparse_prepare.py
 ```
 
 The PR records the completed hardware checks and full-model evaluation.

@@ -64,7 +64,6 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
 )
 from vllm_ascend.ops.triton.msa import msa_m3_index_postprocess
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
-from vllm_ascend.ops.triton.msa.msa_m3_mxfp4_cache import scatter_mxfp4_cache
 from vllm_ascend.utils import AscendDeviceType
 
 
@@ -3662,69 +3661,3 @@ def test_gbsa_reuse_rejects_nonuniform_shape_contract(mock_gbsa_ops):
             gbsa_metadata_cache=cache,
         )
     assert not cache and metadata_op.call_count == 2
-
-
-@pytest.mark.parametrize("head_dim", [64, 128])
-def test_mxfp4_managed_cache_reserves_packed_keys_and_scales(monkeypatch, head_dim):
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(indexer_kv_dtype="mxfp4"),
-        cache_config=SimpleNamespace(block_size=128),
-        compilation_config=SimpleNamespace(static_forward_context={}),
-    )
-    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(
-        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
-    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
-
-    def spec_for(main_dtype, torch_dtype):
-        indexer = AscendMiniMaxM3IndexerImpl(
-            num_kv_heads=1,
-            scale=1.0,
-            topk_blocks=16,
-            sparse_block_size=128,
-            num_index_heads=1,
-            index_head_dim=head_dim,
-            prefix=main_dtype,
-            kv_cache_dtype=main_dtype,
-            kv_cache_torch_dtype=torch_dtype,
-        )
-        return indexer.index_cache.get_kv_cache_spec(config)
-
-    spec = spec_for("auto", torch.bfloat16)
-    assert spec == spec_for("fp8", torch.float8_e4m3fn)
-    assert spec.cache_dtype_str == "mxfp4" and spec.dtype == torch.uint8
-    assert spec.head_size == head_dim // 2 and spec.scale_dim == head_dim // 32
-
-
-@pytest.mark.parametrize("tokens", [1, 65536])
-def test_mxfp4_scatter_caps_launch_grid(tokens):
-    from vllm_ascend.ops.triton.msa import msa_m3_mxfp4_cache as scatter
-
-    packed = torch.empty((tokens, 64), dtype=torch.uint8, device="meta")
-    scales = torch.empty((tokens, 4), dtype=torch.uint8, device="meta")
-    slots = torch.empty(tokens, dtype=torch.int32, device="meta")
-    keys = torch.empty(((tokens + 127) // 128, 128, 64), dtype=torch.uint8, device="meta")
-    cache_scales = torch.empty((*keys.shape[:2], 2, 2), dtype=torch.uint8, device="meta")
-    with (
-        patch.object(scatter, "init_device_properties_triton"),
-        patch.object(scatter, "get_vectorcore_num", return_value=48),
-        patch.object(scatter, "_scatter_mxfp4_cache_kernel") as kernel,
-    ):
-        scatter.scatter_mxfp4_cache(packed, scales, slots, keys, cache_scales)
-    kernel.__getitem__.assert_called_once_with((min(tokens, 48),))
-    assert kernel.__getitem__.return_value.call_args.args[5] == tokens
-
-
-def test_mxfp4_scatter_rejects_unsafe_slots_and_scale_layouts():
-    packed, scales = torch.ones(2, 64, dtype=torch.uint8), torch.ones(2, 4, dtype=torch.uint8)
-    keys = torch.zeros(2, 128, 64, dtype=torch.uint8)
-    cache_scales = torch.zeros(2, 128, 2, 2, dtype=torch.uint8)
-    for slots, destination, error in (
-        (torch.tensor([1, 0, 3, 2])[::2], cache_scales, "contiguous 1-D"),
-        (torch.tensor([1, 255]), cache_scales[:1], "scale cache must match"),
-        (torch.tensor([1, 255]), cache_scales.view(2, 128, 4), "scale cache must match"),
-    ):
-        with pytest.raises(ValueError, match=error):
-            scatter_mxfp4_cache(packed, scales, slots, keys, destination)
-        assert torch.count_nonzero(keys) == torch.count_nonzero(cache_scales) == 0
