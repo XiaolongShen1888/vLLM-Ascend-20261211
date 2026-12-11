@@ -452,7 +452,9 @@ def test_step_metadata_prepares_new_union_contract_with_shared_lengths(selection
     )
     plan = build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
     main = SimpleNamespace(qsa_request_plan=plan, block_table=torch.zeros(1, 2, dtype=torch.int32))
-    compressed = SimpleNamespace(seq_lens=torch.tensor([9], dtype=torch.int32), query_start_loc=torch.tensor([0, 2]))
+    compressed = SimpleNamespace(
+        seq_lens=torch.tensor([9], dtype=torch.int32), query_start_loc=torch.tensor([0, 2], dtype=torch.int32)
+    )
     prepared_ids = set()
     qsa.AscendQSAMetadataBuilder.prepare_step_metadata(
         builder, {"main": main, "compressed": compressed}, ["main"], 2, prepared_ids
