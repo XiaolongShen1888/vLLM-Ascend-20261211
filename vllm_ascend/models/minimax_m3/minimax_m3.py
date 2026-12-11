@@ -601,7 +601,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
-            and self.kv_cache_torch_dtype != torch.int8
+            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and positions.ndim == 1
@@ -613,7 +613,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             == self.k_norm.variance_epsilon
             == self.index_q_norm.variance_epsilon
             == self.index_k_norm.variance_epsilon
-            and getattr(self, "kv_cache_torch_dtype", torch.bfloat16) in (torch.bfloat16, torch.float8_e4m3fn)
         )
 
     def _run_fused_sparse_attention(
@@ -658,8 +657,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.q_norm.variance_epsilon,
             a8c4_cache=extras,
             compact_a8c4=self.main_kv_cache_format == "a8c4",
-            query_dtype=torch.float8_e4m3fn if extras is not None and main_meta.num_prefills == 0 else None,
             index_packed=index_qk,
+            # Union prefill and decode both consume FP8 Q. Other prefill
+            # backends retain their existing BF16 query contract.
+            query_fp8=self.main_kv_cache_format != "fp8_fallback"
+            and key_cache.dtype == torch.float8_e4m3fn
+            and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
