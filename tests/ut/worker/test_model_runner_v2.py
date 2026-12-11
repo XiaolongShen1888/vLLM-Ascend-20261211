@@ -291,6 +291,59 @@ def test_flashmla_target_graph_gate_preserves_batch_semantics(group_specs, expec
         assert gathered is batch_state
 
 
+@pytest.mark.parametrize("pcp", [False, True])
+@pytest.mark.parametrize("has_prefill", [False, True])
+def test_separate_prefill_keeps_cached_prompt_tail_out_of_decode_graph(pcp, has_prefill):
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    runner.model_state.requires_separate_prefill = True
+    state = _make_batch_state([127 if has_prefill else 128, 128], [1, 1], [128, 128])
+    runner.pcp_manager = Mock() if pcp else None
+    if pcp:
+        runner.pcp_manager.prepare_pcp_batch_req_state.return_value = state
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+    assert gathered.has_prefill == has_prefill
+    if has_prefill:
+        assert uniform is None and not gathered.decode_graph_eligible
+        assert gathered.prefill_runs_as_decode_np is None
+    else:
+        assert uniform == 1 and gathered is state
+    if pcp:
+        runner.pcp_manager.set_dispatch_batch_req_state.assert_called_once_with(gathered)
+
+
+@pytest.mark.parametrize(
+    "widths,local_tail,marked,expected_graph",
+    [
+        ([4, 4], False, True, True),
+        ([4, 4], False, False, False),
+        ([4, 4], True, True, False),
+        ([4, 1], False, True, False),
+    ],
+)
+def test_c4_keeps_uniform_remote_prompt_handoff_on_decode_graph(widths, local_tail, marked, expected_graph):
+    runner = _make_runner()
+    runner.model_state.requires_separate_prefill = True
+    runner._target_uses_flashmla = False
+    runner.decode_query_len = 4
+    state = _make_batch_state([127, 127 if local_tail else 128], widths, [128, 128], draft_tokens=3)
+    uniform = 4 if widths == [4, 4] else None
+    output = SimpleNamespace(pd_remote_prompt_tail_req_ids={state.req_ids[0]} if marked else None)
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, uniform)):
+        gathered, dispatch_width = runner.gather_batch_req_state(output, False)
+
+    assert gathered.decode_graph_eligible is expected_graph
+    assert dispatch_width == (4 if expected_graph else None)
+    np.testing.assert_array_equal(gathered.is_prefilling_np, state.is_prefilling_np)
+    if expected_graph:
+        assert gathered is state
+        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [True, False])
+    else:
+        assert gathered.prefill_runs_as_decode_np is None
+
+
 @pytest.mark.parametrize("uses_flashmla", [False, True])
 @pytest.mark.parametrize("draft_tokens", [0, 3])
 def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla, draft_tokens):
