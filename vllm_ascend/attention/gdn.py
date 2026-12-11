@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-from functools import lru_cache, wraps
+from functools import cache, lru_cache, wraps
 from inspect import signature
 
 import torch
@@ -73,6 +73,26 @@ def _get_fla_gdn_prefill_op():
     except ImportError:
         return None
     return chunk_gated_delta_rule_fwd
+
+
+@cache
+def _get_fla_gdn_checkpoint_op(state_dtype: torch.dtype):
+    # Native FLA exports BF16 h. A wider cache must keep its existing
+    # recurrence to avoid silently losing checkpoint precision.
+    if state_dtype != torch.bfloat16 or not get_current_hardware_profile().supports(
+        HardwareCapability.FLA_GDN_PREFILL_CHECKPOINT
+    ):
+        return None
+    fused_fwd = _get_fla_gdn_prefill_op()
+    if fused_fwd is None:
+        return None
+    try:
+        if "return_intermediate_states" in signature(fused_fwd).parameters:
+            return fused_fwd
+    except (TypeError, ValueError):
+        # Older binaries may expose a callable without a Python signature.
+        pass
+    return None
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -1085,21 +1105,35 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
-            supports_fused_prefill = (
-                query_non_spec.dtype == torch.bfloat16
-                and not use_checkpoint_prefill
-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
+            supports_fused_prefill = query_non_spec.dtype == torch.bfloat16 and (
+                head_sharded_pcp or get_pcp_group().world_size == 1
             )
             use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL
             )
-            fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
+            fla_gdn_prefill_op = None
+            if use_fla_gdn_prefill and not use_checkpoint_prefill:
+                fla_gdn_prefill_op = _get_fla_gdn_prefill_op()
+            elif use_fla_gdn_prefill:
+                fla_gdn_prefill_op = _get_fla_gdn_checkpoint_op(ssm_state.dtype)
+            # A5 CHUNK32 applies sigmoid internally. Use the same raw beta
+            # selection for ordinary prefill and for checkpoint-enabled layers.
+            beta_fla = beta_non_spec
+            if fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
+                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            ):
+                beta_fla = b.unsqueeze(0)
+                if has_spec_decode:
+                    beta_fla = beta_fla.index_select(1, non_spec_token_indx)
+                if split_non_spec:
+                    beta_fla = beta_fla[:, num_decode_tokens:]
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
             use_fused_chunk = (
                 fla_gdn_prefill_op is None
                 and supports_fused_prefill
+                and not use_checkpoint_prefill
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
@@ -1115,8 +1149,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     key_non_spec,
                     value_non_spec,
                     g_non_spec,
-                    beta_non_spec,
+                    beta_fla,
                     initial_state,
+                    fused_fwd=fla_gdn_prefill_op,
                 )
                 scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
             elif fla_gdn_prefill_op is not None:
@@ -1125,17 +1160,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
-                # The A5 chunk32 kernel applies sigmoid internally: pass raw b,
-                # while decode and other prefill routes keep the processed beta.
-                # beta = sigmoid(b); dt_bias belongs only to the decay gate
-                # g = -exp(A_log) * softplus(a + dt_bias), computed above.
-                beta_fla = beta_non_spec
-                if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
-                    beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
-                        beta_fla = beta_fla.index_select(1, non_spec_token_indx)
-                    if split_non_spec:
-                        beta_fla = beta_fla[:, num_decode_tokens:]
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,

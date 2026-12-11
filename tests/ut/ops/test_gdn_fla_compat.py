@@ -5,8 +5,13 @@ from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, _get_fla_gdn_prefill_op
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    _get_fla_gdn_checkpoint_op,
+    _get_fla_gdn_prefill_op,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -14,8 +19,10 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 @pytest.fixture(autouse=True)
 def clear_prefill_probe():
     _get_fla_gdn_prefill_op.cache_clear()
+    _get_fla_gdn_checkpoint_op.cache_clear()
     yield
     _get_fla_gdn_prefill_op.cache_clear()
+    _get_fla_gdn_checkpoint_op.cache_clear()
 
 
 @pytest.mark.parametrize("device", list(AscendDeviceType))
@@ -52,3 +59,29 @@ def test_fla_supports_host_only_metadata(fused_available):
         patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=fused_available),
     ):
         assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill() is True
+
+
+@pytest.mark.parametrize(
+    ("device", "state_dtype", "has_intermediate", "supported"),
+    [
+        (AscendDeviceType.A3, torch.bfloat16, True, True),
+        (AscendDeviceType.A5, torch.bfloat16, True, True),
+        (AscendDeviceType.A2, torch.bfloat16, True, False),
+        (AscendDeviceType.A3, torch.float32, True, False),
+        (AscendDeviceType.A5, torch.float16, True, False),
+        (AscendDeviceType.A5, torch.bfloat16, False, False),
+    ],
+)
+def test_fla_checkpoint_requires_compatible_cache_and_operator(device, state_dtype, has_intermediate, supported):
+    def with_h(*, return_intermediate_states=False):
+        pass
+
+    def without_h():
+        pass
+
+    kernel = with_h if has_intermediate else without_h
+    with (
+        patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=kernel),
+        patch("vllm_ascend.attention.gdn.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+    ):
+        assert _get_fla_gdn_checkpoint_op(state_dtype) is (kernel if supported else None)
