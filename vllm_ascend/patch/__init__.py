@@ -141,6 +141,14 @@
 #       engine-core plugin interfaces, or equivalent dynamic intra-decoder DP
 #       load balancing that vllm-ascend can use without monkey-patching.
 #
+# ** File: platform/patch_moe_lora_admission.py **
+#    Target: DPEngineCoreProc.add_request and DPEngineCoreProc._process_engine_step.
+#    Why: Per-rank schedulers do not account for shared expert adapter slots.
+#    How: Reserve capacity in the existing DP store before enqueueing a request.
+#         Reclaim slots after scheduler and in-flight GPU work retire.
+#    Related PR: https://github.com/vllm-project/vllm-ascend/pull/23987
+#    Future plan: Remove the hooks when vLLM provides DP-wide LoRA admission.
+#
 # ** 5a. File: platform/patch_engine_core.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`
