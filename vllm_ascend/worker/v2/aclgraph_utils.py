@@ -49,6 +49,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.ops.vocab_parallel_embedding import DP_EMBEDDING_CAPTURE_BUCKET
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -237,7 +238,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        model = ModelWithContext(
+            model,
+            device_metadata=metadata,
+            use_dp_embedding_bucket=(
+                getattr(model, "uses_dp_embedding_bucket", False)
+                and self.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                and not self.varlen_decode
+            ),
+        )
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
         try:
@@ -267,12 +276,21 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        *,
+        use_dp_embedding_bucket: bool = False,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.use_dp_embedding_bucket = use_dp_embedding_bucket
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -287,6 +305,9 @@ class ModelWithContext(nn.Module):
         if self.is_draft_model_prefill:
             _EXTRA_CTX.is_draft_model_prefill = True
 
+        if self.use_dp_embedding_bucket:
+            # Full graph capture gives every DP rank the same padded token count.
+            forward_context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = True
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
