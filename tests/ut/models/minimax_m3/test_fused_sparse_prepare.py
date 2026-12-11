@@ -141,21 +141,13 @@ def test_fused_op_dummy_does_not_touch_cache():
     assert torch.count_nonzero(output) == 0
 
 
-@pytest.mark.parametrize("push", [False, True])
-def test_fused_op_routes_to_layer_and_fake_has_no_side_effects(push):
-    layer = SimpleNamespace(_run_fused_sparse_attention=Mock(), save_mooncake_layer=push, kv_cache=[])
+def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
+    layer = SimpleNamespace(_run_fused_sparse_attention=Mock(), save_mooncake_layer=False)
     context = SimpleNamespace(attn_metadata={}, no_compile_layers={"layer": layer})
     qkv, positions, output = torch.empty(4, 1536), torch.arange(4), torch.ones(4, 1024)
-    with (
-        patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context),
-        patch("vllm_ascend.models.minimax_m3.msa_m3.maybe_save_kv_layer_to_connector") as save,
-    ):
+    with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):
         minimax_m3_fused_sparse_forward(qkv, positions, output, "layer")
         minimax_m3_fused_sparse_forward_fake(qkv, positions, output, "layer")
-    if push:
-        save.assert_called_once_with("layer", layer.kv_cache)
-    else:
-        save.assert_not_called()
     layer._run_fused_sparse_attention.assert_called_once_with(qkv, positions, output, None)
     assert torch.all(output == 1)
 

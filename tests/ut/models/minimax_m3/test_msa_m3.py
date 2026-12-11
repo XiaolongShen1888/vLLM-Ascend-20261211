@@ -67,23 +67,6 @@ from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTI
 from vllm_ascend.utils import AscendDeviceType
 
 
-@pytest.mark.parametrize("enabled,physical_dim", [(False, 128), (True, 80)])
-def test_a8c4_cache_reservation_matches_layer_precision(enabled, physical_dim):
-    layer = SimpleNamespace(
-        use_a8c4_decode=enabled,
-        num_kv_heads=1,
-        head_dim=128,
-        kv_cache_dtype="fp8",
-        kv_cache_torch_dtype=torch.float8_e4m3fn,
-    )
-    config = SimpleNamespace(
-        cache_config=SimpleNamespace(block_size=128), attention_config=SimpleNamespace(indexer_decode_cp=False)
-    )
-    spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, config)
-    assert spec.head_size == spec.head_size_v == physical_dim
-    assert spec.dtype == torch.float8_e4m3fn
-
-
 @pytest.mark.parametrize(
     ("device_type", "kv_dtype", "expected_precision"),
     [

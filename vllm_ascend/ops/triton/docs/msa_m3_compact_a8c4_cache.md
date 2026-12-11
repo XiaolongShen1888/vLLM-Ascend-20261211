@@ -72,10 +72,11 @@
 
 ## Integration checks
 
-Run the compact and FP8 cache allocation regression:
+Run the MiniMax sparse attention and fused preparation integration tests.
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py -k a8c4
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py \
+    tests/ut/models/minimax_m3/test_fused_sparse_prepare.py
 ```
 
 The PR records the completed hardware checks and full-model evaluation.
