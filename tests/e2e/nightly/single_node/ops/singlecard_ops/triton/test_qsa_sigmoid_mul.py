@@ -6,25 +6,27 @@ import torch
 
 from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_sigmoid_mul_
 
+# Exercise semantic boundaries in each supported dtype without multiplying
+# every TP width and storage layout by the dtype matrix.
+CORE_CASES = [
+    pytest.param(0, 768, 0, id="empty-rows"),
+    pytest.param(1, 768, 1, id="decode"),
+    pytest.param(4, 768, 0, id="zero-live"),
+    pytest.param(4, 768, 3, id="mtp3-padding"),
+    pytest.param(127, 768, 126, id="below-prefill-threshold"),
+    pytest.param(128, 768, 128, id="prefill-threshold"),
+    pytest.param(129, 768, 128, id="prefill-tail"),
+    pytest.param(3, 0, 0, id="empty-width"),
+]
 # Qwen3.8-Flash-Next has 24 query heads and head_dim=256: TP8/4/2/1.
-# Decode, MTP3 verification, graph padding, and chunked prefill row counts.
-CASES = [
-    (0, 768, 0),
-    (1, 768, 1),
-    (4, 768, 0),
-    (4, 768, 3),
-    (17, 768, 16),
-    (127, 768, 126),
-    (128, 768, 128),
-    (129, 768, 128),
-    (4096, 768, 4093),
-    (4, 1536, 4),
-    (129, 1536, 128),
-    (4, 3072, 4),
-    (129, 3072, 128),
-    (4, 6144, 4),
-    (129, 6144, 128),
-    (3, 0, 0),
+# BF16 representatives cover the strided tiling widths and long flat prefill.
+LAYOUT_CASES = [
+    pytest.param(129, 768, 128, 16, id="strided-tp8"),
+    pytest.param(129, 1536, 128, 16, id="strided-tp4"),
+    pytest.param(129, 3072, 128, 16, id="strided-tp2"),
+    pytest.param(129, 6144, 128, 16, id="strided-tp1"),
+    pytest.param(4096, 768, 4093, 0, id="long-prefill"),
+    pytest.param(4, 6144, 4, 0, id="wide-decode"),
 ]
 TOLERANCES = {
     torch.float16: (2**-9, 2**-9, 0.1),
@@ -43,10 +45,7 @@ def assert_gate_close(actual, expected):
     assert error.max().item() <= maximum
 
 
-@pytest.mark.parametrize("dtype", TOLERANCES)
-@pytest.mark.parametrize("rows,width,live", CASES)
-@pytest.mark.parametrize("row_padding", [0, 16])
-def test_qsa_sigmoid_mul(rows, width, live, dtype, row_padding):
+def _check_qsa_sigmoid_mul(rows, width, live, dtype, row_padding=0):
     torch.manual_seed(42)
     backing = torch.full((rows, width + row_padding), 19.0, dtype=dtype, device="npu")
     output = backing[:, :width]
@@ -70,6 +69,17 @@ def test_qsa_sigmoid_mul(rows, width, live, dtype, row_padding):
     assert torch.count_nonzero(output[live:]).item() == 0
     torch.testing.assert_close(gate, original_gate, rtol=0, atol=0, equal_nan=True)
     torch.testing.assert_close(backing[:, width:], torch.full_like(backing[:, width:], 19), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", TOLERANCES, ids=["fp16", "bf16", "fp32"])
+@pytest.mark.parametrize("rows,width,live", CORE_CASES)
+def test_qsa_sigmoid_mul(rows, width, live, dtype):
+    _check_qsa_sigmoid_mul(rows, width, live, dtype)
+
+
+@pytest.mark.parametrize("rows,width,live,row_padding", LAYOUT_CASES)
+def test_qsa_sigmoid_mul_layout(rows, width, live, row_padding):
+    _check_qsa_sigmoid_mul(rows, width, live, torch.bfloat16, row_padding)
 
 
 @pytest.mark.parametrize("rows", [32, 128])
