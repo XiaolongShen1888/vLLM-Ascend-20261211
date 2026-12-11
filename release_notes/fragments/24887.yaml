@@ -1,0 +1,7 @@
+pr: 24887
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp QSA attention on Ascend reuses metadata across layers and supports
+      fused output gating when the matching QSA projection and cache optimizations
+      are installed. Other configurations retain the established execution path.
