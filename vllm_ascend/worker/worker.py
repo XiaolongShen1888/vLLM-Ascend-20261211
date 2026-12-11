@@ -55,6 +55,7 @@ from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, 
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
@@ -98,7 +99,11 @@ from vllm_ascend.core.kv_cache_placement import (
 )
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
@@ -648,8 +653,6 @@ class NPUWorker(GPUWorker):
         # This lazy import avoids torch_npu re-initialization in patch
         # Note that this should be imported after torch.npu.set_device
         # to avoid repeated set_device in extra processes
-        from vllm.triton_utils import HAS_TRITON
-
         if HAS_TRITON:
             import torch_npu._inductor  # noqa: F401
 
@@ -1150,6 +1153,11 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        # Warmup may grow the workspace, so run it before graph capture locks it.
+        # Ascend does not allocate extensible KV caches, and 310P runs without Triton.
+        if self.vllm_config.kernel_config.enable_jit_warmup and HAS_TRITON:
+            self._warm_up_kernels()
+
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
@@ -1235,6 +1243,26 @@ class NPUWorker(GPUWorker):
                 0.0,
             ),
         )
+
+    def _warm_up_kernels(self) -> None:
+        if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
+            logger.info_once("Skip V2 Triton kernel warm-up for compatibility device adaptor.")
+            return
+        supports_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
+        if supports_warmup is not None and not supports_warmup():
+            logger.info_once("Skip V2 Triton kernel warm-up for incompatible fine-grained TP configuration.")
+            return
+        from vllm.v1.worker.gpu.warmup import warmup_kernels
+
+        logger.info("Warming up V2 prefill/decode Triton kernels.")
+        # Warmup runs synthetic prefill/decode steps via execute_model, so
+        # suppress EPLB load recording, msprobe dumps and the runtime guard.
+        eplb = getattr(self.model_runner, "eplb", None)
+        suppress = eplb.suppress() if eplb is not None else nullcontext()
+        warmup_ctx_fn = getattr(self.model_runner, "kernel_warmup_context", None)
+        warmup_ctx = warmup_ctx_fn() if warmup_ctx_fn is not None else nullcontext()
+        with suppress, warmup_ctx:
+            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
     def _warm_up_atb(self):
         x = torch.rand((2, 4), dtype=torch.float16).npu()

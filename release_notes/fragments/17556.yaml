@@ -1,0 +1,18 @@
+pr: 17556
+entries:
+  - category: performance
+    text: >-
+      Pre-compiled Model Runner V2 prefill and decode Triton kernels during engine
+      startup on A2, A3, and A5 when `kernel_config.enable_jit_warmup` is enabled
+      (the default unless `--enforce-eager` is set), reducing cold-cache compilation
+      stalls on the first request (for example, cutting DeepSeek-V4 TP8 `dspark`
+      first-content-token latency from 87.0s to 28.5s on 8x Ascend 910B). Pass
+      `--kernel-config.enable_jit_warmup=False` to skip this startup warmup pass.
+      The warmup is skipped automatically, keeping the previous first-request
+      compilation behavior, when `finegrained_tp_config.lmhead_tensor_parallel_size`
+      is greater than 1, or when data parallel size is greater than 1 and any of
+      `oproj_tensor_parallel_size`, `mlp_tensor_parallel_size`,
+      `shared_expert_tensor_parallel_size`, `gproj_tensor_parallel_size` (or
+      `qkv_iproj_tensor_parallel_size` on Kimi KDA models) in
+      `finegrained_tp_config` is greater than 1.
+    hardware: [A2, A3, A5]
