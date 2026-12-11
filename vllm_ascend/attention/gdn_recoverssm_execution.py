@@ -25,8 +25,9 @@ from vllm_ascend.attention.gdn_recoverssm_metadata import (
     AscendGDNRecoverSSMMetadata,
     AscendGDNRecoverSSMMetadataBuilder,
 )
-from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
+from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext, GDNRecoverSSMLayerCache
 from vllm_ascend.ops.tilelang.gdn_recoverssm.metadata import (
+    GDNRecoverSSMMetadataKernels,
     postprocess_align,
     stage_commit_metadata,
     warmup_align_metadata,
@@ -100,8 +101,16 @@ def startup_gdn_commit_jobs(runner) -> tuple[GDNCommitJob, ...]:
 class GDNCommitGraph:
     """One replay launch for all groups, with graph-stable metadata buffers."""
 
-    def __init__(self, jobs: tuple[GDNCommitJob, ...], accepted: torch.Tensor, bucket: int):
+    def __init__(
+        self,
+        jobs: tuple[GDNCommitJob, ...],
+        accepted: torch.Tensor,
+        bucket: int,
+        *,
+        metadata_kernels: GDNRecoverSSMMetadataKernels | None = None,
+    ):
         self.capacity = min(job.context.commit_plan.capacity for job in jobs)
+        self.metadata_kernels = metadata_kernels
         self.accepted = torch.zeros(self.capacity, dtype=accepted.dtype, device=accepted.device)
         staged = []
         for job in jobs:
@@ -174,6 +183,7 @@ class GDNCommitGraph:
                 target.table,
                 target.computed,
                 copy_accepted=group_index == 0,
+                kernels=self.metadata_kernels,
             )
 
     def replay(self) -> None:
@@ -183,8 +193,9 @@ class GDNCommitGraph:
 class GDNCommitGraphRunner:
     """Synchronous recovery and startup-only capture on the caller stream."""
 
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, *, metadata_kernels: GDNRecoverSSMMetadataKernels | None = None):
         self.capacity = capacity
+        self.metadata_kernels = metadata_kernels if metadata_kernels is not None else GDNRecoverSSMMetadataKernels()
         self.graphs: dict[tuple, GDNCommitGraph] = {}
 
     def run(self, jobs: tuple[GDNCommitJob, ...], accepted: torch.Tensor) -> None:
@@ -241,7 +252,7 @@ class GDNCommitGraphRunner:
             key = self._graph_key(jobs, accepted, bucket)
             if key in self.graphs:
                 continue
-            graph = GDNCommitGraph(jobs, accepted, bucket)
+            graph = GDNCommitGraph(jobs, accepted, bucket, metadata_kernels=self.metadata_kernels)
             bound = tuple(
                 replace(
                     target,
@@ -273,9 +284,19 @@ class AscendGDNRecoverSSMState(RecoverSSMState):
 
     _step: tuple[RecoverSSMMetadata, ...] | None
 
-    def __init__(self, runner: GDNCommitGraphRunner):
+    def __init__(
+        self,
+        runner: GDNCommitGraphRunner,
+        *,
+        metadata_kernels: GDNRecoverSSMMetadataKernels | None = None,
+    ):
         super().__init__()
         self.runner = runner
+        self.metadata_kernels = (
+            metadata_kernels
+            if metadata_kernels is not None
+            else getattr(runner, "metadata_kernels", None) or GDNRecoverSSMMetadataKernels()
+        )
 
     def commit_step(self, num_sampled, idx_mapping, *, state_indices, num_accepted_tokens):
         step = self._step
@@ -324,6 +345,7 @@ class AscendGDNRecoverSSMState(RecoverSSMState):
                 count=meta.num_spec_decodes,
                 block_size=commit.block_size,
                 width=commit.block_table.shape[1],
+                kernels=self.metadata_kernels,
             )
 
     def close(self) -> None:
@@ -436,7 +458,9 @@ def profile_gdn_recovery_memory(runner) -> int:
     if not jobs:
         raise RuntimeError("GDN graph profiling requires target GDN cache groups")
 
-    temp_executor = GDNCommitGraphRunner(runner.max_num_reqs)
+    state = getattr(getattr(runner, "model_state", None), "recoverssm", None)
+    metadata_kernels = state.metadata_kernels if isinstance(state, AscendGDNRecoverSSMState) else None
+    temp_executor = GDNCommitGraphRunner(runner.max_num_reqs, metadata_kernels=metadata_kernels)
     try:
         for job in jobs:
             if job.table is not None:
@@ -449,6 +473,7 @@ def profile_gdn_recovery_memory(runner) -> int:
                     temp_num_accepted,
                     block_size=job.block_size,
                     width=job.table.shape[1],
+                    kernels=temp_executor.metadata_kernels,
                 )
         temp_executor.prepare(jobs)
         torch.npu.synchronize()
@@ -505,6 +530,7 @@ def capture_gdn_recovery_graphs(runner, *, profile_only: bool = False) -> int:
                 runner.model_state.num_accepted_tokens_gpu,
                 block_size=job.block_size,
                 width=job.table.shape[1],
+                kernels=executor.metadata_kernels,
             )
     executor.prepare(jobs)
     torch.npu.synchronize()
@@ -528,3 +554,93 @@ def reserve_gdn_recovery_memory(worker, available_bytes: int) -> int:
     if reserve >= available_bytes:
         raise ValueError(f"GDN graph reserve ({reserve} bytes) leaves no KV cache budget ({available_bytes} bytes)")
     return available_bytes - reserve
+
+
+def register_gdn_recoverssm_warmup(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    block_tables: Any,
+    *,
+    model_state: Any,
+) -> None:
+    """Register reachable TileLang GDN RecoverSSM compile keys with JitWarmupRegistry.
+
+    Called from the model state's ``initialize_kv_cache`` hook while the
+    runner's ``jit_warmup_registry`` window is active and packed Mamba pools and
+    block tables have their final strides.
+    """
+    state = getattr(model_state, "recoverssm", None)
+    if not isinstance(state, AscendGDNRecoverSSMState):
+        return
+    forward_ctx = vllm_config.compilation_config.static_forward_context
+    capacity = int(vllm_config.scheduler_config.max_num_seqs)
+    align = get_mamba_cache_mode(vllm_config.cache_config) == "align"
+    spec_query_len = int(vllm_config.speculative_config.num_speculative_tokens) + 1
+
+    block_table_widths: list[int] = []
+    block_sizes: list[int] = []
+    table_strides: list[tuple[int, int]] = []
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        gdn_layers = [
+            forward_ctx[name]
+            for name in group.layer_names
+            if name in forward_ctx and getattr(forward_ctx[name], "use_gdn_recoverssm", False)
+        ]
+        if not gdn_layers:
+            continue
+        first_layer = gdn_layers[0]
+        kv_cache = getattr(first_layer, "kv_cache", None)
+        if not kv_cache:
+            continue
+        caches = [GDNRecoverSSMLayerCache.from_layer(layer) for layer in gdn_layers]
+        first_cache = caches[0]
+        conv_dim_strides = {cache.conv.stride(1) for cache in caches}
+        conv_shared_dim_stride = next(iter(conv_dim_strides)) if len(conv_dim_strides) == 1 else None
+        conv_history_len = first_cache.conv.shape[2] - (spec_query_len - 1)
+        if align:
+            table_gpu = block_tables.block_tables[group_id].gpu
+            width = int(table_gpu.shape[1])
+            block_size = int(getattr(group.kv_cache_spec, "block_size", 1))
+            block_table_widths.append(width)
+            block_sizes.append(block_size)
+            table_strides.append((int(table_gpu.stride(0)), int(table_gpu.stride(1))))
+        else:
+            width = 1
+            block_size = 1
+
+        ops = getattr(first_layer, "_gdn_recoverssm_ops", None)
+        register_ops = getattr(ops, "register_warmup", None)
+        if callable(register_ops):
+            a_log = getattr(first_layer, "A_log", None)
+            dt_bias = getattr(first_layer, "dt_bias", None)
+            a_log_dtype = a_log.dtype if isinstance(a_log, torch.Tensor) else torch.float32
+            dt_bias_dtype = dt_bias.dtype if isinstance(dt_bias, torch.Tensor) else torch.bfloat16
+            register_ops(
+                a_log_dtype=a_log_dtype,
+                dt_bias_dtype=dt_bias_dtype,
+                checkpoint_stride=tuple(first_cache.checkpoint.stride()),
+                replay_stride=tuple(first_cache.replay.stride()),
+                conv_dtype=first_cache.conv.dtype,
+                conv_channels=int(first_cache.conv.shape[1]),
+                conv_history_len=int(conv_history_len),
+                conv_shared_dim_stride=conv_shared_dim_stride,
+                num_layers=len(gdn_layers),
+                capacity=capacity,
+                align=align,
+                block_table_widths=(width,) if align else (),
+                block_sizes=(block_size,) if align else (),
+            )
+
+    state_idx_gpu = getattr(model_state, "_mamba_state_idx_gpu", None)
+    num_accepted_gpu = getattr(model_state, "num_accepted_tokens_gpu", None)
+    state.metadata_kernels.register_warmup(
+        capacity=capacity,
+        align=align,
+        block_table_widths=block_table_widths,
+        block_sizes=block_sizes,
+        table_strides=table_strides,
+        state_indices_dtype=state_idx_gpu.dtype if isinstance(state_idx_gpu, torch.Tensor) else torch.int32,
+        state_indices_stride=tuple(state_idx_gpu.stride()) if isinstance(state_idx_gpu, torch.Tensor) else (1,),
+        num_accepted_dtype=num_accepted_gpu.dtype if isinstance(num_accepted_gpu, torch.Tensor) else torch.int32,
+        num_accepted_stride=tuple(num_accepted_gpu.stride()) if isinstance(num_accepted_gpu, torch.Tensor) else (1,),
+    )

@@ -103,7 +103,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 gdn_layers.append(layer)
         ops = initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config, device=self.device)
         if ops is not None and ops.bind_commit is not None:
-            self.recoverssm = AscendGDNRecoverSSMState(GDNCommitGraphRunner(self.max_num_reqs))
+            from vllm_ascend.ops.tilelang.gdn_recoverssm.metadata import GDNRecoverSSMMetadataKernels
+
+            metadata_kernels = GDNRecoverSSMMetadataKernels()
+            self.recoverssm = AscendGDNRecoverSSMState(
+                GDNCommitGraphRunner(self.max_num_reqs, metadata_kernels=metadata_kernels),
+                metadata_kernels=metadata_kernels,
+            )
 
     def reserve_extra_graph_memory(self, worker: Any, available_bytes: int) -> int:
         from vllm_ascend.attention.gdn_recoverssm_execution import (
@@ -129,7 +135,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from vllm_ascend.attention.gdn_recoverssm_execution import AscendGDNRecoverSSMState
 
         if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
-            self.recoverssm.runner.close()
+            self.recoverssm.close()
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
@@ -173,6 +179,18 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        from vllm_ascend.attention.gdn_recoverssm_execution import (
+            AscendGDNRecoverSSMState,
+            register_gdn_recoverssm_warmup,
+        )
+
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            register_gdn_recoverssm_warmup(
+                self.vllm_config,
+                kv_cache_config,
+                block_tables,
+                model_state=self,
+            )
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope

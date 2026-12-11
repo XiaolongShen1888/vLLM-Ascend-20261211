@@ -119,6 +119,7 @@ def resolve_tilelang_ops(contract):
 class GDNRecoverSSMOps:
     verify: Callable[..., torch.Tensor]
     bind_commit: Callable[..., Callable[..., None]] | None = None
+    register_warmup: Callable[..., None] | None = None
 
 
 def bind_commit(ctx: Any, binder: Callable[..., Callable[..., None]]) -> Callable[..., None]:
@@ -144,7 +145,11 @@ def load_gdn_recoverssm_backend(contract: Any) -> GDNRecoverSSMOps:
 
         return GDNRecoverSSMOps(gdn_recoverssm_verify)
     kernels = resolve_tilelang_ops(contract)
-    return GDNRecoverSSMOps(verify=kernels.verify, bind_commit=partial(bind_commit, binder=kernels.bind_commit))
+    return GDNRecoverSSMOps(
+        verify=kernels.verify,
+        bind_commit=partial(bind_commit, binder=kernels.bind_commit),
+        register_warmup=getattr(kernels, "register_warmup", None),
+    )
 
 
 def initialize_gdn_recoverssm_layers(

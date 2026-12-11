@@ -41,9 +41,13 @@ commit contexts per target GDN group (including full `align` block-table widths
 and `warmup_align_metadata`) without initializing KV pools or mutating global
 ACLGraph registries, then deducts the measured footprint plus a 150 MiB margin
 from the KV budget and releases all temporary state even on failure.
-After target/draft warmup, startup captures bounded batch buckets via
-`AscendModelState` lifecycle hooks using NULL pages and zero lengths on a
-non-default stream ordered with the caller stream. Runtime signature misses fall
-back to eager recovery on the same TileLang provider and caller stream without
-online capture. Recovery completes in stream order before align-mode boundary
-bookkeeping; rebinding or shutdown releases captured graphs.
+During `AscendQwen4ExpModelState.initialize_kv_cache()`, while the runner's
+`JitWarmupRegistry` activation window is open and packed Mamba pools have their
+final strides, `register_gdn_recoverssm_warmup()` registers all reachable
+TileLang compile keys so `kernel_warmup()` compiles remaining variants before
+capture. After target/draft warmup, startup captures bounded batch buckets via
+`getattr`-guarded model-state lifecycle helpers using NULL pages and zero
+lengths on a non-default stream ordered with the caller stream. Runtime
+signature misses fall back to eager recovery on the same TileLang provider and
+caller stream without online capture. Recovery completes in stream order before
+align-mode boundary bookkeeping; rebinding or shutdown releases captured graphs.
