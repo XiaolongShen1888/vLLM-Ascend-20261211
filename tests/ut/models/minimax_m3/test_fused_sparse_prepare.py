@@ -17,6 +17,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
 def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
+        main_kv_cache_format="native",
         use_dspark=False,
         kv_cache_torch_dtype=torch.bfloat16,
         indexer_proj=None,
@@ -143,7 +144,7 @@ def test_fused_op_dummy_does_not_touch_cache():
 
 
 def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
-    layer = SimpleNamespace(_run_fused_sparse_attention=Mock())
+    layer = SimpleNamespace(_run_fused_sparse_attention=Mock(), notify_mooncake_layer_ready=False)
     context = SimpleNamespace(attn_metadata={}, no_compile_layers={"layer": layer})
     qkv, positions, output = torch.empty(4, 1536), torch.arange(4), torch.ones(4, 1024)
     with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):

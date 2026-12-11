@@ -249,6 +249,7 @@ def _make_vllm_config(
                     num_kv_heads=2,
                     head_dim=128,
                     topk_blocks=16,
+                    main_kv_cache_format="native",
                 ),
             }
         ),
@@ -1805,6 +1806,8 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     mock_get_vllm_config.return_value = SimpleNamespace(
         model_config=SimpleNamespace(),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        kv_transfer_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     mock_kv_dtype.return_value = torch.bfloat16
