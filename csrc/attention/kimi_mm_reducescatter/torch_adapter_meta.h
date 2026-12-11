@@ -10,7 +10,7 @@
 namespace vllm_ascend {
 inline std::optional<at::Tensor> kimi_mm_reducescatter_meta(
     const at::Tensor& weight, const std::string&, const std::optional<at::Tensor>& input,
-    const std::optional<at::Tensor>& out, int64_t, int64_t groupSize)
+    std::optional<at::Tensor> out, int64_t, int64_t groupSize)
 {
     // An opaque communicator name cannot describe a FakeTensor group.
     // The model's opportunistic call keeps its compiled fallback.
