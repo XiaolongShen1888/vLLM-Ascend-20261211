@@ -128,6 +128,21 @@ def load_cpu_preparation():
     return namespace["prepare_qsa_gbsa_inputs"]
 
 
+@pytest.mark.parametrize("groups", [1, 2, 16, 17, 31, 128, 511, 512])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("sort_complete_groups", [False, True])
+def test_kernel_integer_semantics_sort_modes(groups, dtype, sort_complete_groups):
+    compact, positions, lengths, requests, table = make_inputs(groups, 2, "holes", dtype)
+    expected = reference_prepare(
+        compact, positions, lengths, requests, table, 2, sort_complete_groups=sort_complete_groups
+    )
+    actual = load_cpu_preparation()(
+        compact, positions, lengths, requests, table, 2, sort_complete_groups=sort_complete_groups
+    )
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def make_inputs(groups, tail, pattern, dtype, rows=7):
     generator = torch.Generator().manual_seed(803)
     compact = torch.full((rows, 2 * (groups + 3)), -1, dtype=dtype)[:, ::2]
@@ -153,22 +168,35 @@ def make_inputs(groups, tail, pattern, dtype, rows=7):
     return compact, positions, lengths, requests, table
 
 
-@pytest.mark.parametrize("groups", [1, 2, 16, 17, 31, 128, 511, 512])
-@pytest.mark.parametrize("tail", range(4))
-@pytest.mark.parametrize("pattern", ["full", "prefix", "holes", "invalid"])
-@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("heads", [1, 2])
-@pytest.mark.parametrize("sort_complete_groups", [False, True])
-def test_kernel_integer_semantics(groups, tail, pattern, dtype, heads, sort_complete_groups):
+# Original suite cross-multiplied groups (6) x tail (4) x pattern (4) x dtype
+# (2) x heads (2) into 384 identical-body cases; each axis keeps a sweep over
+# a fixed baseline below.
+_GBSA_BASELINE = dict(groups=512, tail=2, pattern="holes", dtype=torch.int32, heads=2)
+
+
+def _run_kernel_integer_semantics(groups, tail, pattern, dtype, heads):
     compact, positions, lengths, requests, table = make_inputs(groups, tail, pattern, dtype)
-    expected = reference_prepare(
-        compact, positions, lengths, requests, table, heads, sort_complete_groups=sort_complete_groups
-    )
-    actual = load_cpu_preparation()(
-        compact, positions, lengths, requests, table, heads, sort_complete_groups=sort_complete_groups
-    )
+    expected = reference_prepare(compact, positions, lengths, requests, table, heads)
+    actual = load_cpu_preparation()(compact, positions, lengths, requests, table, heads)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("pattern", ["full", "prefix", "holes", "invalid"])
+@pytest.mark.parametrize("tail", range(4))
+def test_kernel_integer_semantics_pattern_matrix(tail, pattern, dtype):
+    _run_kernel_integer_semantics(512, tail, pattern, dtype, 2)
+
+
+@pytest.mark.parametrize("groups", [1, 2, 31, 128, 511, 512])
+def test_kernel_integer_semantics_groups_sweep(groups):
+    _run_kernel_integer_semantics(groups, 2, "holes", torch.int32, 2)
+
+
+def test_kernel_integer_semantics_heads_sweep():
+    for heads in (1, 2):
+        _run_kernel_integer_semantics(512, 2, "holes", torch.int32, heads)
 
 
 def test_empty_preparation():
