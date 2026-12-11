@@ -19,6 +19,7 @@ from vllm_ascend.models.minimax_m3 import (
     _get_rope_parameters,
     _sparse_attention_layer_ids,
 )
+from vllm_ascend.models.minimax_m3 import minimax_m3 as m3
 from vllm_ascend.models.minimax_m3.minimax_m3 import (
     _MMRS_MAX_TOKENS,
     _MMRS_MIN_TOKENS,
@@ -170,6 +171,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             cache_config=None,
             compilation_config=CompilationConfig(mode=CompilationMode.NONE),
             quant_config=None,
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
             speculative_config=SimpleNamespace(
                 method="dspark",
                 uses_target_hidden_states=True,
@@ -259,6 +261,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 model_config=SimpleNamespace(hf_text_config=text_config),
                 cache_config=None,
                 quant_config=None,
+                parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
                 speculative_config=SimpleNamespace(method=method) if method else None,
                 compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
             )
@@ -660,6 +663,280 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         rope_parameters["partial_rotary_factor"] = 1.0
 
         self.assertEqual(config.rope_parameters["partial_rotary_factor"], 0.5)
+
+
+class TestAGMMIntegration(unittest.TestCase):
+    def test_m3_agmm_deployment(self):
+        config = SimpleNamespace(
+            lora_config=None,
+            weight_transfer_config=None,
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=True),
+        )
+        with (
+            patch("vllm_ascend.utils.get_ascend_config") as ascend,
+            patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
+            patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
+        ):
+            ascend.return_value.rl_config.enabled = False
+            self.assertTrue(m3._supports_m3_agmm(config))
+            for obj, attr, value in (
+                (config.parallel_config, "use_sequence_parallel_moe", False),
+                (ascend.return_value.rl_config, "enabled", True),
+                (config, "weight_transfer_config", object()),
+                (config, "lora_config", object()),
+                (offloader, "return_value", object()),
+                (torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None),
+            ):
+                with self.subTest(attr=attr), patch.object(obj, attr, value):
+                    self.assertFalse(m3._supports_m3_agmm(config))
+
+    def test_m3_agmm_normalizes_once(self):
+        from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+
+        for reason in ("threshold", "shard", "residual", "norm", "producer_disabled", "fused"):
+            with self.subTest(reason=reason):
+                rows = 511 if reason == "threshold" else 512
+                x = torch.ones(rows, 8, dtype=torch.bfloat16)
+                residual = x.float() if reason == "residual" else x
+                norm = Mock(weight=x[0].float() if reason == "norm" else x[0], return_value=(x, x))
+                op = Mock()
+                op.can_fuse.return_value = reason != "shard"
+                activation = QuantizedActivation(
+                    data=x.to(torch.int8),
+                    scale=torch.ones(rows),
+                    orig_dtype=x.dtype,
+                    orig_shape=x.shape,
+                    quant_key=m3.kInt8DynamicTokenSym,
+                )
+                with patch.object(m3, "maybe_fused_add_norm_quant", return_value=(activation, x)) as producer:
+                    if reason == "producer_disabled":
+                        producer.side_effect = lambda x, r, norm, layer: norm(x, r)
+                    y, r = m3._run_m3_agmm(op, norm, x, residual, 1023)
+                self.assertIs(r, x)
+                if reason == "fused":
+                    norm.assert_not_called()
+                    op.run_fallback.assert_not_called()
+                    op.run_quantized.assert_called_once_with(activation.data, activation.scale, 1023)
+                    self.assertIs(y, op.run_quantized.return_value)
+                else:
+                    norm.assert_called_once_with(x, residual)
+                    op.run_quantized.assert_not_called()
+                    op.run_fallback.assert_called_once_with(x, 1023)
+                    self.assertIs(y, op.run_fallback.return_value)
+
+    def test_batch_invariant_uses_shared_norm_fallback(self):
+        from vllm_ascend.models.common.ops import fused_norm_quant as fq
+
+        x = torch.ones(512, 8, dtype=torch.bfloat16)
+        op = Mock()
+        op.layer.custom_op = None
+        norm = Mock(weight=x[0], return_value=(x, x))
+        fq._fused_add_norm_quant_producers.cache_clear()
+        self.addCleanup(fq._fused_add_norm_quant_producers.cache_clear)
+        with (
+            patch.object(fq, "get_current_hardware_profile"),
+            patch.object(fq, "get_ascend_config"),
+            patch.object(fq, "get_ascend_input_quant_key", return_value=m3.kInt8DynamicTokenSym),
+            patch.object(fq.envs, "VLLM_BATCH_INVARIANT", True),
+        ):
+            m3._run_m3_agmm(op, norm, x, x, 1023)
+        norm.assert_called_once_with(x, x)
+        op.run_fallback.assert_called_once_with(x, 1023)
+        op.run_quantized.assert_not_called()
+
+    def test_dynamic_graph_reuses_one_projection_node_across_threshold(self):
+        graphs = []
+        calls = []
+
+        def backend(gm, inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        class Attention:
+            layer_name = "attn"
+            qkv_proj = SimpleNamespace(output_size_per_partition=7)
+
+            def __call__(self, positions, hidden_states, precomputed_qkv):
+                return precomputed_qkv
+
+        decoder = SimpleNamespace(
+            use_sequence_parallel=True,
+            is_layer_sparse=False,
+            self_attn=Attention(),
+            post_attention_layernorm=lambda x, residual: (x, residual),
+            mlp=lambda x: x,
+        )
+
+        def forward(x, residual, positions):
+            return MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, True)
+
+        def run(x, residual, full_tokens):
+            calls.append((x.shape[0], full_tokens))
+            return x.new_zeros((full_tokens, 7)), x + residual
+
+        # Use the real schema and fake kernel, with a CPU implementation for this test only.
+        lib = torch.library.Library("vllm", "IMPL", "CPU")
+        self.addCleanup(lib._destroy)
+        with patch.object(m3, "get_forward_context") as context:
+            decoder.self_attn.run_rms_norm_quant_agmm = run
+            context.return_value.no_compile_layers = {"attn": decoder.self_attn}
+            lib.impl("minimax_m3_rms_norm_quant_agmm", m3.minimax_m3_rms_norm_quant_agmm)
+            compiled = torch.compile(forward, backend=backend, fullgraph=True, dynamic=True)
+            shapes = ((511, 2043), (512, 2047), (513, 2052), (511, 2042))
+            for rows, tokens in shapes:
+                x = torch.ones(rows, 16)
+                qkv, residual = compiled(x, x.clone(), torch.arange(tokens))
+                self.assertEqual(qkv.shape, (tokens, 7))
+                torch.testing.assert_close(residual, x + x)
+        self.assertEqual(calls, list(shapes))
+        self.assertEqual(len(graphs), 1)
+        op = torch.ops.vllm.minimax_m3_rms_norm_quant_agmm
+        self.assertEqual(sum(node.target in (op, op.default) for node in graphs[0].graph.nodes), 1)
+
+    def test_model_binds_only_local_supported_packed_projections(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(vocab_size=16, hidden_size=4, num_hidden_layers=6)
+            ),
+            cache_config=None,
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+            quant_config=Mock(),
+            speculative_config=None,
+        )
+        layers = nn.ModuleList([nn.Identity() for _ in range(6)])
+        for layer in layers[1:5]:
+            layer.self_attn = nn.Module()
+            layer.input_layernorm = nn.Identity()
+        first, plain, unsupported, packed = layers[1:5]
+        plain.self_attn.qkv_proj = nn.Identity()
+        for layer in (first, unsupported, packed):
+            layer.self_attn.qkv_proj = Mock(spec=m3.AscendMiniMaxM3QKVParallelLinearWithIndexer)
+
+        with (
+            patch.object(m3, "get_pp_group", return_value=SimpleNamespace(is_first_rank=False, is_last_rank=False)),
+            patch.object(m3, "spec_decode_needs_target_embed", return_value=False),
+            patch.object(m3, "make_layers", return_value=(1, 5, layers)),
+            patch.object(m3, "make_pp_empty_intermediate_tensors"),
+            patch.object(m3, "_supports_m3_agmm", return_value=True) as supported,
+            patch.object(m3, "_run_m3_agmm") as run,
+            patch.object(m3, "SequenceParallelAllGatherMatmulOp") as make,
+        ):
+            agmm = Mock(enabled=True)
+            make.side_effect = [Mock(enabled=False), agmm]
+            MiniMaxM3Model(vllm_config=config)
+            supported.assert_called_once_with(config)
+            self.assertEqual(
+                [c.args[0] for c in make.call_args_list], [unsupported.self_attn.qkv_proj, packed.self_attn.qkv_proj]
+            )
+            for layer in (first, plain, unsupported):
+                self.assertFalse(hasattr(layer.self_attn, "run_rms_norm_quant_agmm"))
+            x, residual = torch.ones(2, 16), torch.zeros(2, 16)
+            packed.self_attn.run_rms_norm_quant_agmm(x, residual, 7)
+            run.assert_called_once_with(agmm, packed.input_layernorm, x, residual, 7)
+
+    def test_decoder_does_not_gather_twice(self):
+        decoder = Mock(use_sequence_parallel=True, is_layer_sparse=False)
+        decoder.self_attn.run_rms_norm_quant_agmm = Mock()
+        x, residual, positions = Mock(shape=(512, 16)), Mock(), Mock(shape=(2047,))
+        residual_out, qkv = object(), object()
+        decoder.post_attention_layernorm.return_value = (x, residual_out)
+        with (
+            patch(f"{MiniMaxM3DecoderLayer.__module__}.sp_all_gather") as gather,
+            patch.object(torch.ops.vllm, "minimax_m3_rms_norm_quant_agmm") as dispatch,
+        ):
+            dispatch.return_value = (qkv, residual_out)
+            MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, True)
+        gather.assert_not_called()
+        decoder.input_layernorm.assert_not_called()
+        dispatch.assert_called_once_with(
+            x, residual, positions, decoder.self_attn.layer_name, decoder.self_attn.qkv_proj.output_size_per_partition
+        )
+        decoder.self_attn.assert_called_once_with(positions, x, precomputed_qkv=qkv)
+        decoder.post_attention_layernorm.assert_called_once_with(decoder.self_attn.return_value, residual_out)
+
+    def test_small_or_unbound_shard_bypasses_agmm_dispatch(self):
+        for rows, bound in ((511, True), (512, False)):
+            decoder = Mock(use_sequence_parallel=True, is_layer_sparse=False)
+            decoder.self_attn = Mock(spec=["run_rms_norm_quant_agmm"] if bound else [])
+            x = torch.ones(rows, 16)
+            positions = torch.arange(rows * 4 - 1)
+            decoder.input_layernorm.return_value = (x, x)
+            decoder.post_attention_layernorm.return_value = (x, x)
+            with (
+                self.subTest(rows=rows, bound=bound),
+                patch.object(m3, "sp_all_gather", return_value=x.repeat(4, 1)) as gather,
+                patch.object(torch.ops.vllm, "minimax_m3_rms_norm_quant_agmm") as dispatch,
+            ):
+                MiniMaxM3DecoderLayer.forward(decoder, positions, x, x, True)
+                dispatch.assert_not_called()
+                decoder.input_layernorm.assert_called_once_with(x, x)
+                gather.assert_called_once_with(x)
+                decoder.self_attn.assert_called_once()
+                self.assertNotIn("precomputed_qkv", decoder.self_attn.call_args.kwargs)
+                self.assertEqual(decoder.self_attn.call_args.kwargs["hidden_states"].shape, (len(positions), 16))
+
+    def test_missing_residual_uses_original_first_layer(self):
+        decoder = Mock(use_sequence_parallel=True, is_layer_sparse=False)
+        decoder.self_attn.run_rms_norm_quant_agmm = Mock()
+        x, positions = Mock(), Mock(shape=(3,))
+        decoder.post_attention_layernorm.return_value = (x, x)
+        with patch(f"{MiniMaxM3DecoderLayer.__module__}.sp_all_gather", return_value=[1, 2, 3, 4]) as gather:
+            MiniMaxM3DecoderLayer.forward(decoder, positions, x, None, True)
+        decoder.input_layernorm.assert_called_once_with(x)
+        gather.assert_called_once_with(decoder.input_layernorm.return_value)
+        decoder.self_attn.assert_called_once_with(positions=positions, hidden_states=[1, 2, 3])
+
+    def test_fake_outputs_describe_trimmed_qkv_and_local_residual(self):
+        x, r = Mock(), Mock(shape=(512, 16))
+        with patch.object(m3, "get_forward_context") as context:
+            outputs = m3._rms_norm_quant_agmm_fake(x, r, Mock(shape=(2047,)), "a", 7)
+        context.assert_not_called()
+        x.new_empty.assert_called_once_with((2047, 7))
+        r.new_empty.assert_called_once_with((512, 16))
+        self.assertEqual(outputs, (x.new_empty.return_value, r.new_empty.return_value))
+
+    def test_sparse_attention_consumes_global_qkv_once(self):
+        positions, local = torch.arange(7), torch.zeros(2, 16)
+        qkv = torch.arange(7 * 12, dtype=torch.float32).reshape(7, 12)
+        attn = MiniMaxM3SparseAttention.__new__(MiniMaxM3SparseAttention)
+        torch.nn.Module.__init__(attn)
+        attn.q_size, attn.kv_size, attn.index_q_size, attn.idx_head_dim = 4, 2, 2, 2
+        attn.layer_name, attn.indexer_proj = "attn", None
+        attn.qkv_proj = Mock(side_effect=AssertionError("QKV already projected"))
+        attn.indexer = SimpleNamespace(index_cache=SimpleNamespace(dtype=torch.bfloat16))
+        attn._qk_norm = attn._index_qk_norm = lambda q, k: (q, k)
+        attn.rotary_emb = lambda positions, q, k: (q, k)
+        attn.o_proj = lambda x: (x, None)
+        with (
+            patch.object(attn, "_can_fuse_sparse_prepare", return_value=True) as guard,
+            patch.object(torch.ops.vllm, "minimax_m3_fused_sparse_forward") as fused,
+            patch.object(torch.ops.vllm, "minimax_m3_sparse_forward") as separate,
+        ):
+            output = attn(positions, local, precomputed_qkv=qkv)
+            guard.assert_called_once_with(positions, qkv)
+            fused.assert_called_once_with(qkv, positions, output, "attn", None)
+            self.assertEqual(output.shape, (7, 4))
+            separate.assert_not_called()
+
+            guard.return_value = False
+            output = attn(positions, local, precomputed_qkv=qkv)
+            separate.assert_called_once()
+            torch.testing.assert_close(separate.call_args.args[:5], qkv.split([4, 2, 2, 2, 2], dim=-1))
+            self.assertIs(separate.call_args.args[5], output)
+            self.assertEqual(output.shape, (7, 4))
+            fused.assert_called_once()
+
+            # An unpacked projection still computes the two projections once each.
+            attn.qkv_proj = Mock(return_value=(qkv[:, :8], None))
+            attn.indexer_proj = Mock(return_value=(qkv[:, 8:], None))
+            separate.reset_mock()
+            guard.reset_mock()
+            hidden = torch.zeros(7, 16)
+            attn(positions, hidden)
+            guard.assert_called_once_with(positions, hidden)
+            attn.qkv_proj.assert_called_once_with(hidden)
+            attn.indexer_proj.assert_called_once_with(hidden)
+            torch.testing.assert_close(separate.call_args.args[:5], qkv.split([4, 2, 2, 2, 2], dim=-1))
 
 
 if __name__ == "__main__":
