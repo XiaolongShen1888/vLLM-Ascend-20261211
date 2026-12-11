@@ -142,7 +142,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
-    skip_ring_state_update,
 )
 
 if not vllm_version_is("0.34.0"):
@@ -1426,7 +1425,12 @@ class NPUModelRunner(GPUModelRunner):
             input_batch,
             valid_state_slots=valid_state_slots,
         )
-        prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
+        input_batch.valid_dummy_state_slots = valid_state_slots
+        prepare_v41_dummy_ring_state(
+            self,
+            input_batch.num_reqs,
+            valid_state_slots=valid_state_slots,
+        )
         slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
         return block_tables, slot_mappings
 
@@ -1519,6 +1523,19 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    @contextmanager
+    def _runtime_idle_dp_context(self, enabled: bool):
+        model_state = getattr(self, "model_state", None)
+        if model_state is None or not enabled:
+            yield
+            return
+        previous = getattr(model_state, "is_runtime_idle_dp_run", False)
+        model_state.is_runtime_idle_dp_run = True
+        try:
+            yield
+        finally:
+            model_state.is_runtime_idle_dp_run = previous
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1529,12 +1546,12 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
@@ -1554,7 +1571,7 @@ class NPUModelRunner(GPUModelRunner):
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            skip_ring_state_update(skip_ring),
+            self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):

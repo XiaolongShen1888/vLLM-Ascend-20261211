@@ -1257,8 +1257,9 @@ def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
         patch("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state") as prepare_ring,
     ):
         assert runner.prepare_dummy_attn(dummy, valid_state_slots=valid_state_slots) == ((), None)
+    assert dummy.valid_dummy_state_slots is valid_state_slots
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
-    prepare_ring.assert_called_once_with(runner, dummy.num_reqs)
+    prepare_ring.assert_called_once_with(runner, dummy.num_reqs, valid_state_slots=valid_state_slots)
 
 
 @pytest.mark.parametrize("promised,padded,expected", [(6, 16, 6), (6, 1, 6), (None, 16, 1)])
