@@ -468,6 +468,10 @@ def _minimax_m3_index_score_topk(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the CANN MsaIndexScore TopK fusion and return its block indices.
 
+    With ``return_values=True``, each block ID is paired with its FP32 score
+    so Indexer CP can merge candidates across ranks. Otherwise the second
+    output is the per-row valid count if supplied or requested, or ``None``.
+
     Returns ``[num_index_heads, total_q, topk]`` int32 logical block IDs, already
     ordered by the operator, plus the valid count or the selected FP32 scores.
     """
