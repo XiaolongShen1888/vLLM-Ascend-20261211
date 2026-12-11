@@ -700,3 +700,143 @@ def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sa
     model_state.add_request(1, request)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7
+
+
+def _chunk_inputs(
+    *,
+    query_lens: list[int],
+    seq_lens: list[int],
+    prefill_lens: list[int],
+    is_prefilling: list[bool] | None = None,
+    idx_mapping: list[int] | None = None,
+    is_dummy: bool = False,
+):
+    num_reqs = len(query_lens)
+    offsets = np.insert(np.cumsum(query_lens, dtype=np.int32), 0, 0)
+    total = int(offsets[-1])
+    batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        num_tokens_after_padding=total,
+        query_start_loc_np=offsets,
+        is_prefilling_np=np.array([True] * num_reqs if is_prefilling is None else is_prefilling, dtype=np.bool_),
+        idx_mapping_np=np.arange(num_reqs, dtype=np.int32) if idx_mapping is None else np.array(idx_mapping),
+        seq_lens_np=np.array(seq_lens, dtype=np.int32),
+        prefill_len_np=np.array(prefill_lens, dtype=np.int32),
+        is_dummy=is_dummy,
+    )
+    return replay_mod.DecoderReplayInputs(
+        batch, (), torch.empty(1, max(total, 1)), [], torch.zeros(max(num_reqs, 1), dtype=torch.int32)
+    )
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "prefill_len", "expect_skip"),
+    [
+        pytest.param(8, 16, True, id="well-before-tail"),
+        pytest.param(8, 10, True, id="exact-window-boundary"),
+        pytest.param(8, 9, False, id="overlaps-tail-by-one"),
+        pytest.param(8, 8, False, id="final-chunk"),
+    ],
+)
+def test_nonfinal_chunk_skips_decoder_at_window_boundary(state, seq_len, prefill_len, expect_skip):
+    # state.layers.window == 2
+    replay_inputs = _chunk_inputs(query_lens=[8], seq_lens=[seq_len], prefill_lens=[prefill_len])
+    state.prepare(replay_inputs, CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is expect_skip
+    if expect_skip:
+        assert state.layers.rows is None
+        assert state.decoder_skipped_until[0] == seq_len
+        state._gather.assert_not_called()
+    else:
+        assert state.layers.rows is not None
+        assert state.decoder_skipped_until[0] == 0
+        state._gather.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    ["decode", "keeps_rows", "mm_req", "dummy", "pp", "spec_decode", "for_capture"],
+)
+def test_nonfinal_chunk_skip_respects_guards(state, blocker):
+    is_prefilling = [False] if blocker == "decode" else [True]
+    if blocker == "keeps_rows":
+        state.keeps_rows[0] = True
+    elif blocker == "mm_req":
+        state.has_mm_req[0] = True
+    elif blocker == "pp":
+        state.config.parallel_config.pipeline_parallel_size = 2
+    elif blocker == "spec_decode":
+        state.config.speculative_config = object()
+    replay_inputs = _chunk_inputs(
+        query_lens=[8],
+        seq_lens=[8],
+        prefill_lens=[16],
+        is_prefilling=is_prefilling,
+        is_dummy=(blocker == "dummy"),
+    )
+    state.prepare(replay_inputs, CUDAGraphMode.NONE, for_capture=(blocker == "for_capture"))
+    assert state.layers.skip_decoder is False
+    assert state.decoder_skipped_until[0] == 0
+
+
+@pytest.mark.parametrize("peer_skips", [True, False], ids=["all-ranks-skip", "peer-needs-decoder"])
+def test_dp_skip_decoder_requires_all_replicas(state, monkeypatch, peer_skips):
+    state.config.parallel_config.data_parallel_size = 2
+    monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda _: False)
+    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=object()))
+
+    def fake_all_reduce(tensor, group=None):
+        peer_flags = 1 | (int(peer_skips) << 1)
+        tensor[:, 1] = torch.tensor([peer_flags, 2], dtype=torch.int32)
+
+    monkeypatch.setattr(replay_mod.dist, "all_reduce", fake_all_reduce)
+    replay_inputs = _chunk_inputs(query_lens=[8], seq_lens=[8], prefill_lens=[16])
+    state.prepare(replay_inputs, CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is peer_skips
+    assert state.decoder_skipped_until[0] == (8 if peer_skips else 0)
+
+
+def test_skipped_chunk_clamps_subsequent_uncompacted_chunk_swa_floor(state):
+    # window=2, prefill_len=10:
+    # Step 1: chunk [0, 8) skips decoder -> decoder_skipped_until[0] == 8.
+    step1 = _chunk_inputs(query_lens=[8], seq_lens=[8], prefill_lens=[10])
+    state.prepare(step1, CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is True
+    assert state.decoder_skipped_until[0] == 8
+
+    # Step 2: final chunk [8, 10) has query_len == window (2), which would not
+    # normally compact. Because SWA KV below 8 was never written, prepare must
+    # route through compact metadata with decoder_replay_floor=[8].
+    step2 = _chunk_inputs(query_lens=[2], seq_lens=[10], prefill_lens=[10])
+    state.prepare(step2, CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is False
+    assert state.layers.rows is not None
+    assert state._gather.call_args.kwargs["decoder_replay_floor"].tolist() == [8]
+    assert state.dropped_before.np[:2].tolist() == [0, 0]
+
+    # Step 3: first decode token at pos 10 has chunk_start=10 >= 8 + 2 - 1 = 9,
+    # so its SWA window [9, 10] is fully populated and needs no compaction.
+    state._gather.reset_mock()
+    step3 = _chunk_inputs(query_lens=[1], seq_lens=[11], prefill_lens=[10], is_prefilling=[False])
+    state.prepare(step3, CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is False
+    assert state.layers.rows is None
+    state._gather.assert_not_called()
+
+
+def test_request_reuse_resets_mm_and_decoder_skip_floor(state, monkeypatch):
+    monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
+    model_state = EngramModelState.__new__(EngramModelState)
+    model_state.decoder_replay_state = state
+    model_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    state.has_mm_req[2] = True
+    state.decoder_skipped_until[2] = 8192
+
+    model_state.add_request(2, SimpleNamespace(replay_start=0, sampling_params=None, mm_features=None))
+    assert not state.has_mm_req[2]
+    assert state.decoder_skipped_until[2] == 0
+
+    model_state.add_request(2, SimpleNamespace(replay_start=0, sampling_params=None, mm_features=[object()]))
+    assert state.has_mm_req[2]
+    assert state.decoder_skipped_until[2] == 0

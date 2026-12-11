@@ -35,6 +35,7 @@ class AscendDecoderReplayLayers:
         self.write_batch_kv = write_batch_kv
         self.first_swa_prefix = first_swa_prefix
         self.rows: torch.Tensor | None = None
+        self.skip_decoder: bool = False
         self.context_factory: Callable[[], AbstractContextManager[None]] | None = None
         self.num_actual_rows = 0
         self.num_padded_rows: int | None = None
@@ -43,6 +44,14 @@ class AscendDecoderReplayLayers:
         self.first_swa_plan_ratios: tuple[int, ...] | None = None
 
     def __call__(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+        if self.skip_decoder:
+            if self.write_batch_kv is not None:
+                # The cut layer's cache is shared by later layers, so populate it
+                # for every token even when skipping the decoder tail.
+                self.write_batch_kv(*states[:4])
+            hidden_states, pre_mix = states[0], states[1]
+            assert hidden_states is not None and pre_mix is not None
+            return (hidden_states.new_zeros(hidden_states.shape), pre_mix.new_zeros(pre_mix.shape))
         if self.rows is None:
             if self.context_factory is not None:
                 # A peer DP replica compacted its batch. Keep our original PCP
