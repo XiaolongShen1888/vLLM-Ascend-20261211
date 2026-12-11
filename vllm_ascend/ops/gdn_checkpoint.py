@@ -27,8 +27,7 @@ def _supports_checkpoint_boundary_policy(config) -> bool:
 
 
 def initialize_gdn_checkpoints(layer) -> None:
-    ascend_config = get_ascend_config()
-    if not ascend_config.gdn_internal_prefill_checkpoints:
+    if not get_ascend_config().gdn_internal_prefill_checkpoints:
         return
     # Do not advertise unsupported layers: the upstream all-layer capability
     # check keeps the scheduler's split fallback when any layer cannot export.
@@ -54,7 +53,6 @@ def initialize_gdn_checkpoints(layer) -> None:
     if "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__:
         raise ValueError("GDN internal checkpoints require vLLM with PR #60050")
     layer._ascend_internal_checkpoint_enabled = True
-    layer._ascend_fla_checkpoints_enabled = ascend_config.gdn_fla_prefill_checkpoints
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
     layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens

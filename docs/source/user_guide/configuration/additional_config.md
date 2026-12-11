@@ -565,12 +565,9 @@ Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
 
-On A3 and A5, you can experiment with exporting checkpoints from the native
-FLA prefill kernel by adding `"gdn_fla_prefill_checkpoints": true` to the
-same additional configuration. This uses the installed FLA package's
-`return_intermediate_states` interface. If it is unavailable, the usual
-Triton implementation is used. FLA emits dense BF16 chunk-start states
-even for an FP32 cache, which can affect inference accuracy and increase
-peak memory. Validate both on the target workload before enabling this
-option. A prefill batch without a new checkpoint uses the same FLA
-recurrence without requesting the intermediate states.
+On A3 and A5, a BF16 recurrent-state cache uses native FLA prefill when
+the installed operator exposes `return_intermediate_states`. Other cache
+dtypes and unsupported FLA packages retain the Triton path. Native FLA
+emits dense BF16 chunk-start states for batches with checkpoint targets,
+which can increase peak memory. Batches without new checkpoint targets
+use the same recurrence without requesting the intermediate states.

@@ -199,8 +199,8 @@ def test_native_fla_chunk_state_matches_separate_prefix():
     from vllm_ascend.ops.gdn_checkpoint import select_fla_checkpoint_states
 
     profile = get_current_hardware_profile()
-    if not profile.supports(HardwareCapability.FLA_GDN_PREFILL):
-        pytest.skip("Native FLA GDN prefill is unavailable on this device")
+    if not profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHECKPOINT):
+        pytest.skip("Native FLA GDN checkpoint export is unavailable on this device")
     use_chunk32 = profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
     chunk_size = 32 if use_chunk32 else 64
     torch.manual_seed(31)
@@ -215,7 +215,7 @@ def test_native_fla_chunk_state_matches_separate_prefix():
     q, k, v = (torch.randn(1, 128, heads, dim, device=device, dtype=torch.bfloat16) * 0.1 for _ in range(3))
     g = torch.full((1, 128, heads), -0.01, device=device)
     beta = torch.full((1, 128, heads), 0.0 if use_chunk32 else 0.5, device=device, dtype=torch.bfloat16)
-    initial = torch.randn(1, heads, dim, dim, device=device, dtype=torch.float32) * 0.001
+    initial = torch.randn(1, heads, dim, dim, device=device, dtype=torch.bfloat16) * 0.001
 
     def prefill(tokens, return_intermediate_states):
         cu_cpu = torch.tensor([0, tokens], dtype=torch.int32)

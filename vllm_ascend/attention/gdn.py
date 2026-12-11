@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-from functools import lru_cache, wraps
+from functools import cache, lru_cache, wraps
 from inspect import signature
 
 import torch
@@ -75,8 +75,14 @@ def _get_fla_gdn_prefill_op():
     return chunk_gated_delta_rule_fwd
 
 
-@lru_cache(maxsize=1)
-def _get_fla_gdn_checkpoint_op():
+@cache
+def _get_fla_gdn_checkpoint_op(state_dtype: torch.dtype):
+    # Native FLA exports BF16 h. A wider cache must keep its existing
+    # recurrence to avoid silently losing checkpoint precision.
+    if state_dtype != torch.bfloat16 or not get_current_hardware_profile().supports(
+        HardwareCapability.FLA_GDN_PREFILL_CHECKPOINT
+    ):
+        return None
     fused_fwd = _get_fla_gdn_prefill_op()
     if fused_fwd is None:
         return None
@@ -1108,8 +1114,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             fla_gdn_prefill_op = None
             if use_fla_gdn_prefill and not use_checkpoint_prefill:
                 fla_gdn_prefill_op = _get_fla_gdn_prefill_op()
-            elif use_fla_gdn_prefill and getattr(self, "_ascend_fla_checkpoints_enabled", False):
-                fla_gdn_prefill_op = _get_fla_gdn_checkpoint_op()
+            elif use_fla_gdn_prefill:
+                fla_gdn_prefill_op = _get_fla_gdn_checkpoint_op(ssm_state.dtype)
             # A5 CHUNK32 applies sigmoid internally. Use the same raw beta
             # selection for ordinary prefill and for checkpoint-enabled layers.
             beta_fla = beta_non_spec
