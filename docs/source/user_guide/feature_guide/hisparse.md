@@ -40,7 +40,7 @@ across requests.
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
+| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
@@ -99,6 +99,18 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 `kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+
+#### Prefill DCP with HiSparse on Decode
+
+Use the P/D Pull configuration above (`use_layerwise` unset or `false` on both
+endpoints) with
+[load_balance_proxy_server_example.py](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment).
+Enable `--decode-context-parallel-size` greater than 1 only on Prefill (without
+HiSparse), following [Decode Context Parallel](context_parallel.md#dcp-usage)
+for DCP sizing and `--cp-kv-cache-interleave-size`. Keep PCP=1 and DCP=1 on
+Decode, and list `HiSparseConnector` before `MooncakeConnectorV2` in
+`MultiConnector`. Keep the P/D kernel block size identical on both endpoints and
+equal to the Decode Host Source page size.
 
 ### Combining HiSparse with AscendStore
 
