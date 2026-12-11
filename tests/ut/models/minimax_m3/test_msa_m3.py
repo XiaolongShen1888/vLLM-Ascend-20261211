@@ -66,6 +66,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     minimax_m3_sparse_attn_decode as minimax_m3_sparse_attn_decode_npu,
 )
 from vllm_ascend.ops.triton.msa import msa_m3_index_postprocess
+from vllm_ascend.ops.triton.msa import remap_index_slots as remap_slots_module
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
 from vllm_ascend.utils import AscendDeviceType
 
@@ -931,6 +932,19 @@ def test_indexer_metadata_builder(batch_spec: BatchSpec) -> None:
             assert metadata.prefill.start_loc is not None
             assert rebuilt.prefill.start_loc is not None
             assert rebuilt.prefill.start_loc.data_ptr() == metadata.prefill.start_loc.data_ptr()
+
+
+@pytest.mark.parametrize("num_slots", [0, 1, 256, 257])
+def test_remap_index_slots_launch_and_output_buffer(num_slots):
+    source = torch.arange(num_slots, dtype=torch.int64)
+    output = torch.empty_like(source)
+    with patch.object(remap_slots_module, "_remap_index_slots_kernel") as kernel:
+        assert remap_slots_module.remap_index_slots(source, output, 4, 1) is output
+    if num_slots:
+        kernel.__getitem__.assert_called_once_with(((num_slots + 255) // 256,))
+        kernel.__getitem__.return_value.assert_called_once_with(source, output, num_slots, 1, 4, 128, 256)
+    else:
+        kernel.__getitem__.assert_not_called()
 
 
 @pytest.mark.parametrize("tp,n,cann", [(4, 1, False), (4, 1, True), (4, 2, True)])

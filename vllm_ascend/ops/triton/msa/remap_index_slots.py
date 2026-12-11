@@ -17,7 +17,7 @@ def _remap_index_slots_kernel(
     source_ptr, output_ptr, num_slots, rank, SHARDS: tl.constexpr, PAGE_SIZE: tl.constexpr, TILE: tl.constexpr
 ):
     offset = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    slot = tl.load(source_ptr + offset, offset < num_slots, other=-1)
+    slot = tl.load(source_ptr + offset, offset < num_slots, other=-1).to(tl.int64)
     page = slot // PAGE_SIZE
     owned = (slot >= 0) & (page % SHARDS == rank)
     local = page // SHARDS * PAGE_SIZE + slot % PAGE_SIZE
