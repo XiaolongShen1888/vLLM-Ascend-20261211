@@ -1,0 +1,6 @@
+pr: 25161
+entries:
+  - category: feature
+    text: Accelerated Qwen4 GDN speculative decoding with `--use-replayssm` on Ascend 950PR/950DT via native TileLang RecoverSSM operators and synchronous recovery ACLGraphs, delivering +3.85% to +18.86% P4+D4 decode throughput gains with lossless GPQA accuracy.
+    model: Qwen4
+    hardware: [A5]
