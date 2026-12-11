@@ -1,0 +1,7 @@
+pr: 20427
+entries:
+  - category: feature
+    text: >-
+      Added opt-in in-place ACL graph restoration after sleep using the CaMem
+      graph pool, with single-device A5 MRV2 BF16 Qwen2.5 regression coverage.
+    hardware: [A5]

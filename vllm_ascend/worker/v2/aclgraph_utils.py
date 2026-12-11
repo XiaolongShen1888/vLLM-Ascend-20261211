@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Callable, Hashable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -48,6 +48,8 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.device_allocator.camem import CaMemAllocator
+from vllm_ascend.device_allocator.sleep_mode_backend import graph_offload_requested
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -94,6 +96,8 @@ class AscendGraphManagerMixin:
 
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
+
+    pool: tuple[int, int]
 
     def __init__(
         self,
@@ -240,8 +244,16 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
+        original_pool = self.pool
         try:
-            with communicator_switch():
+            pool_context = nullcontext(original_pool)
+            if graph_offload_requested(self.vllm_config) and not getattr(
+                self.model_runner, "_sleep_graph_profile_only", False
+            ):
+                # The upstream capture-pool predicate selects cuMem only on CUDA.
+                pool_context = CaMemAllocator.get_instance().cudagraph_pool()
+            with pool_context as pool, communicator_switch():
+                self.pool = pool
                 return super().capture(
                     model,
                     model_state,
@@ -257,6 +269,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     **capture_kwargs,
                 )
         finally:
+            self.pool = original_pool
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()

@@ -20,7 +20,7 @@ import atexit
 import gc
 import mmap
 import os
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -220,7 +220,9 @@ class CaMemAllocator(CuMemAllocator):
         total_bytes = 0
         backup_bytes = 0
         has_policy_conflict = False
-        discarded = discardable_allocations(self.allocator_and_pools, discardable)
+        # Captured ACL graphs can still reference graph pool blocks marked inactive.
+        weights_pools = {"weights": self.allocator_and_pools.get("weights", ())}
+        discarded = discardable_allocations(weights_pools, discardable)
 
         for ptr, data in self.pointer_to_data.items():
             offload = data.tag in offload_tags and ptr not in discarded
@@ -341,5 +343,18 @@ class CaMemAllocator(CuMemAllocator):
             if allocation["allocated_size"] == 0 and data and not data.is_asleep:
                 unmap_and_release(self._python_free_callback(allocation["address"]))
 
-    def cudagraph_pool(self):
-        raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")
+    @contextmanager
+    def cudagraph_pool(self) -> Iterator[tuple[int, int]]:
+        """Yield the NPU pool used for sleep-managed graph captures."""
+        if "cudagraph" not in self.allocator_and_pools:
+            allocator = get_pluggable_allocator(self.python_malloc_callback, self.python_free_callback)
+            pool = torch.npu.memory.MemPool(allocator._allocator)
+            self.allocator_and_pools["cudagraph"] = [(pool, allocator)]
+        pool, _ = self.allocator_and_pools["cudagraph"][0]
+        old_tag = self.current_tag
+        self.current_tag = "cudagraph"
+        try:
+            # capture_begin routes graph allocations through the pool id.
+            yield pool.id
+        finally:
+            self.current_tag = old_tag
