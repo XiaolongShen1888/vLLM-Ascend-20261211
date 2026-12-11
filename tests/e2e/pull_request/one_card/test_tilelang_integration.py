@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -224,3 +227,86 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     compiled = torch.compile(copy, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(source), source, rtol=0, atol=0)
     assert len(compilations) == 1
+
+
+@torch.inference_mode()
+def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
+    import tilelang
+
+    from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+    from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
+    from vllm_ascend.models.glm5next.ops import kda
+    from vllm_ascend.ops.tilelang.kda_prefill import register_kda_prefill_warmup
+
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    torch.npu.manual_seed(15232)
+    heads, dim = 8, 128
+    width = heads * dim
+    dtype = torch.bfloat16
+    offsets = torch.tensor([0, 65, 65, 192], dtype=torch.int32)
+    rows = 192
+    stride = width * dim + dim
+    qkv = torch.randn((rows, 3 * width), dtype=dtype, device=device)
+    q, k, v = (part.view(1, rows, heads, dim) for part in qkv.split(width, dim=-1))
+    gate = torch.randn(q.shape, dtype=dtype, device=device)
+    beta = torch.randn(q.shape[:-1], dtype=dtype, device=device)
+    a_log = torch.randn(heads, device=device) * 0.3
+    dt_bias = torch.randn(width, device=device) * 0.4 - 9
+    state = torch.randn((5, stride), dtype=torch.float32, device=device) * 0.125
+    state_indices = torch.tensor([3, 2, 1], dtype=torch.int32, device=device)
+    has_initial = torch.tensor([True, True, False], device=device)
+    metadata = _build_non_spec_chunked_prefill_metadata(
+        SimpleNamespace(),
+        offsets,
+        device,
+        build_device_metadata=False,
+    )
+    batch_metadata = prepare_glm_kda_prefill_metadata(
+        SimpleNamespace(
+            prefill_query_start_loc=offsets.to(device),
+            prefill_state_indices=state_indices,
+            prefill_has_initial_state=has_initial,
+            non_spec_prefill_metadata=SimpleNamespace(chunk=metadata),
+        )
+    )
+
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        prefill = register_kda_prefill_warmup(device, heads, dim, stride, dtype)
+    assert prefill is not None
+    registry.warmup()
+
+    def run(tilelang_prefill):
+        slab = state.clone()
+        cache = slab[:, 32 : 32 + width * dim].view(5, heads, dim, dim)
+        dst = q.new_empty(q.shape)
+        output = kda.chunk_kda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            cache,
+            batch_metadata.kda_prefill_state_indices,
+            batch_metadata.kda_prefill_has_initial_state,
+            metadata,
+            a_log,
+            dt_bias,
+            -5.0,
+            tilelang_prefill=tilelang_prefill,
+            prefill_query_start_loc=batch_metadata.kda_prefill_query_start_loc,
+            output_buffer=dst,
+        )
+        if tilelang_prefill is not None:
+            assert output.data_ptr() == dst.data_ptr()
+        return output, slab
+
+    expected_output, expected_state = run(None)
+    with (
+        patch.object(kda, "run_chunk_kda", side_effect=AssertionError("TileLang fell back to CANN")),
+        patch.object(tilelang, "compile", side_effect=AssertionError("TileLang compiled after startup")),
+    ):
+        actual_output, actual_state = run(prefill)
+    torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)
+    torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)
