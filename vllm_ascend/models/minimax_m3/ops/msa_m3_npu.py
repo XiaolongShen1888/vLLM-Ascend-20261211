@@ -472,15 +472,31 @@ def _minimax_m3_index_score_topk(
     ordered by the operator, plus the valid count or the selected FP32 scores.
     """
     if isinstance(index_kv_cache, tuple) and len(index_kv_cache) == 2 and index_kv_cache[0].dtype == torch.uint8:
-        score_op = mxfp4_index_score
-    else:
-        from cann_ops_transformer.ops import msa_index_score
+        output = mxfp4_index_score(
+            idx_q,
+            index_kv_cache,
+            start_loc,
+            block_table=block_table,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            atten_mask=causal_mask,
+            layout_key="BBND",
+            sparse_mode=3 if causal_mask is not None else 0,
+            return_choice=2 if return_values else 1,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+        if return_values:
+            return output[0], output[1]
+        return _split_fused_index_score_output(output, need_counts=need_counts)
 
-        index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
-        if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
-            idx_q = _to_fp8_e4m3(idx_q)
-        score_op = msa_index_score
-    output = score_op(
+    from cann_ops_transformer.ops import msa_index_score
+
+    index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
+    if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
+        idx_q = _to_fp8_e4m3(idx_q)
+    output = msa_index_score(
         idx_q,
         index_kv_cache,
         start_loc,

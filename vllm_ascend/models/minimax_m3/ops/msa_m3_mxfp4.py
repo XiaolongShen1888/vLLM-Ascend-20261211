@@ -161,6 +161,7 @@ def mxfp4_index_forward(layer, metadata, iq, packed_query, cache):
                 **topk_args,
             )
         else:
+            # Indexer CP supplies both local_seq_lens and the sharded decode implementation.
             from .msa_m3_npu import minimax_m3_index_decode_sharded
 
             decode, counts = minimax_m3_index_decode_sharded(
