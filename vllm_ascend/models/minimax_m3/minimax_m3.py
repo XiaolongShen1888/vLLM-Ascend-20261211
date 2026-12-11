@@ -118,6 +118,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3SparseBackend,
     AscendMiniMaxM3SparseImpl,
     AscendMiniMaxM3SparseMetadata,
+    MainKVCacheFormat,
     _get_minimax_m3_dense_backend,
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
@@ -184,10 +185,12 @@ def _resolve_layer_kv_cache_dtypes(
     return kv_cache_dtype, kv_cache_torch_dtype
 
 
-def _use_compact_a8c4(vllm_config: VllmConfig, head_dim: int, cache_dtype: torch.dtype, block_size: int) -> bool:
-    """Select the supported compact-cache profile without a user switch."""
+def _resolve_main_kv_cache_format(
+    vllm_config: VllmConfig, prefix: str, head_dim: int, cache_dtype: torch.dtype, block_size: int
+) -> MainKVCacheFormat:
+    """Resolve the main KV format for both prefill and decode of this layer."""
     parallel = vllm_config.parallel_config
-    return (
+    if (
         get_ascend_device_type() == AscendDeviceType.A5
         and not is_draft_config_context()
         and head_dim == 128
@@ -197,7 +200,9 @@ def _use_compact_a8c4(vllm_config: VllmConfig, head_dim: int, cache_dtype: torch
         and vllm_config.model_config.hf_text_config.num_hidden_layers == _GBSA_FP8_DECODE_NUM_LAYERS
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and _supports_compact_a8c4_transfer(vllm_config)
-    )
+    ):
+        return "fp8_fallback" if extract_layer_index(prefix) in _GBSA_FP8_DECODE_LAYER_IDS else "a8c4"
+    return "native"
 
 
 def _supports_compact_a8c4_transfer(vllm_config: VllmConfig) -> bool:
@@ -367,17 +372,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             prefix,
             vllm_config.model_config,
         )
-        self.use_a8c4 = _use_compact_a8c4(
-            vllm_config, self.head_dim, self.kv_cache_torch_dtype, sparse_cfg["sparse_block_size"]
+        self.main_kv_cache_format = _resolve_main_kv_cache_format(
+            vllm_config, prefix, self.head_dim, self.kv_cache_torch_dtype, sparse_cfg["sparse_block_size"]
         )
         transfer = vllm_config.kv_transfer_config
-        self.save_mooncake_layer = bool(
+        self.notify_mooncake_layer_ready = bool(
             transfer is not None
             and _supports_compact_a8c4_transfer(vllm_config)
             and transfer.is_kv_producer
             and transfer.get_from_extra_config("use_layerwise", False)
         )
-        self.use_a8c4_decode = self.use_a8c4 and extract_layer_index(prefix) not in _GBSA_FP8_DECODE_LAYER_IDS
         self.attn_backend = AscendMiniMaxM3SparseBackend
         self.impl = AscendMiniMaxM3SparseImpl(
             self.num_heads,
@@ -387,8 +391,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype=self.kv_cache_dtype,
             topk_blocks=sparse_cfg["sparse_topk_blocks"],
             sparse_block_size=sparse_cfg["sparse_block_size"],
-            use_a8c4=self.use_a8c4,
-            use_a8c4_decode=self.use_a8c4_decode,
+            main_kv_cache_format=self.main_kv_cache_format,
         )
         self.topk_blocks = sparse_cfg["sparse_topk_blocks"]
         self.sparse_block_size = sparse_cfg["sparse_block_size"]
@@ -463,7 +466,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
         physical_head_dim = self.head_dim
-        if self.kv_cache_torch_dtype == torch.float8_e4m3fn and self.use_a8c4_decode:
+        if self.main_kv_cache_format == "a8c4":
             physical_head_dim = COMPACT_A8C4_PHYSICAL_HEAD_SIZE
         return spec_cls(
             block_size=vllm_config.cache_config.block_size,
@@ -495,7 +498,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         k_insert = key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         v_insert = value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         slots = main_meta.slot_mapping[:num_tokens]
-        if self.use_a8c4_decode:
+        if self.main_kv_cache_format == "a8c4":
             views = cached_compact_a8c4_cache_views(self, self.kv_cache)
             compact_cache_scatter(k_insert, v_insert, self.kv_cache, slots, views=views)
         else:
@@ -629,7 +632,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
         extras = None
-        if self.use_a8c4_decode:
+        if self.main_kv_cache_format == "a8c4":
             (pk, sk), (pv, sv) = cached_compact_a8c4_cache_views(self, self.kv_cache)
             extras = (pk, pv, sk, sv)
         index_cache = self.indexer.index_cache.kv_cache
@@ -654,7 +657,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
             a8c4_cache=extras,
-            compact_a8c4=self.use_a8c4_decode,
+            compact_a8c4=self.main_kv_cache_format == "a8c4",
             query_dtype=torch.float8_e4m3fn if extras is not None and main_meta.num_prefills == 0 else None,
             index_packed=index_qk,
         )

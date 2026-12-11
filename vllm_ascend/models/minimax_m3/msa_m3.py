@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import torch
 from torch import nn
@@ -76,6 +76,8 @@ if not vllm_version_is("0.34.0"):
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
+
+MainKVCacheFormat = Literal["native", "fp8_fallback", "a8c4"]
 
 
 @lru_cache
@@ -880,7 +882,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         context = vllm_config.compilation_config.static_forward_context
         for name in layer_names:
             layer = context[name]
-            if not layer.use_a8c4 and _can_use_union_attention(
+            if layer.main_kv_cache_format == "native" and _can_use_union_attention(
                 kv_cache_spec.dtype, layer.num_heads, layer.num_kv_heads, layer.head_dim, self.block_size
             ):
                 union_configs.add((layer.num_heads, layer.topk_blocks))
@@ -929,7 +931,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             context = vllm_config.compilation_config.static_forward_context
             for name in layer_names:
                 layer = context[name]
-                kv_dtype = torch.uint8 if layer.use_a8c4_decode else kv_cache_spec.dtype
+                kv_dtype = torch.uint8 if layer.main_kv_cache_format == "a8c4" else kv_cache_spec.dtype
                 self.decode_gbsa_configs.add(
                     (layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks, kv_dtype)
                 )
@@ -1140,8 +1142,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         *,
         topk_blocks: int,
         sparse_block_size: int,
-        use_a8c4: bool = False,
-        use_a8c4_decode: bool | None = None,
+        main_kv_cache_format: MainKVCacheFormat = "native",
     ) -> None:
         if kv_cache_dtype.startswith("fp8") and not get_current_hardware_profile().supports(
             HardwareCapability.FP8_ATTENTION
@@ -1159,10 +1160,9 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         self.topk_blocks = topk_blocks
         self.block_size = sparse_block_size
         self._dequant_scale: torch.Tensor | None = None
-        self.use_a8c4 = use_a8c4
-        self.use_a8c4_decode = use_a8c4 if use_a8c4_decode is None else use_a8c4_decode
-        # The current Union path requires dense FP8 pages.
-        self.use_union_attention = not self.use_a8c4 and _can_use_union_attention(
+        self.main_kv_cache_format = main_kv_cache_format
+        # The A8C4 profile uses ordinary GBSA prefill even on its FP8 fallback layers.
+        self.use_union_attention = main_kv_cache_format == "native" and _can_use_union_attention(
             kv_cache_dtype, num_heads, self.num_kv_heads, head_size, sparse_block_size
         )
 
@@ -1191,7 +1191,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         prefill_cache = kv_cache
         decode_cache = kv_cache
         fp4_scales = None
-        if self.use_a8c4_decode:
+        if self.main_kv_cache_format == "a8c4":
             from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import cached_compact_a8c4_cache_views
 
             (k4, ks), (v4, vs) = cached_compact_a8c4_cache_views(self, kv_cache)
@@ -1664,8 +1664,8 @@ def minimax_m3_sparse_forward(
 
     layer = forward_context.no_compile_layers[layer_name]
     layer._run_sparse_attention(query, key, value, index_query, index_key, attn_output)
-    if layer.save_mooncake_layer:
-        # The main K/V and index K/scale writes are now ordered before one fence.
+    if layer.notify_mooncake_layer_ready:
+        # Layerwise push records one event after the main and index cache writes.
         maybe_save_kv_layer_to_connector(layer_name, layer.kv_cache)
 
 
@@ -1694,8 +1694,8 @@ def minimax_m3_fused_sparse_forward(
         return
     layer = forward_context.no_compile_layers[layer_name]
     layer._run_fused_sparse_attention(qkv, positions, attn_output, index_qk)
-    if layer.save_mooncake_layer:
-        # The main K/V and index K/scale writes are now ordered before one fence.
+    if layer.notify_mooncake_layer_ready:
+        # Layerwise push records one event after the main and index cache writes.
         maybe_save_kv_layer_to_connector(layer_name, layer.kv_cache)
 
 

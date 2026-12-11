@@ -249,8 +249,7 @@ def _make_vllm_config(
                     num_kv_heads=2,
                     head_dim=128,
                     topk_blocks=16,
-                    use_a8c4=False,
-                    use_a8c4_decode=False,
+                    main_kv_cache_format="native",
                 ),
             }
         ),
