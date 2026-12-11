@@ -993,7 +993,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             return False
         o_proj = self.self_attn.o_proj
         # The fused paths bypass quant_method.apply().
-        if not isinstance(o_proj.quant_method, UnquantizedLinearMethod):
+        if not isinstance(o_proj.quant_method, UnquantizedLinearMethod) or getattr(o_proj, "bias", None) is not None:
             return False
 
         original_op = getattr(o_proj, "custom_op", None)
@@ -1001,14 +1001,13 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             localtp = True
             group = original_op.comm_group
         else:
-            if not self.use_sequence_parallel or isinstance(o_proj, HeadParallelRowLinear):
+            if not self.use_sequence_parallel or isinstance(o_proj, HeadParallelRowLinear) or original_op is not None:
                 return False
             localtp = False
             group = get_tp_group()
 
-        if group.world_size == 1:
-            if localtp:
-                o_proj.custom_op = None
+        localtp_decode_graph = cudagraph_mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE)
+        if group.world_size not in (2, 4, 8) or (localtp and not localtp_decode_graph):
             return False
 
         backend = group.device_group._get_backend(torch.device("npu"))
@@ -1019,7 +1018,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             group,
             hcom,
             exchange_input=localtp,
-            localtp_decode_graph=cudagraph_mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE),
+            localtp_decode_graph=localtp_decode_graph,
         )
         if o_proj_owns_sp_rs and isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its

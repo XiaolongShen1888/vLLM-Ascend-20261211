@@ -225,9 +225,9 @@ endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
-# Build HCCL setup and the optional Direct-UB kernel into the Ascend 950 extension.
-if(SOC_VERSION MATCHES "ascend950")
-  include(csrc/ops/kimi_mm_reducescatter/kernels.cmake)
+# Compile the A5 Torch adapter and probe the peer-memory runtime APIs.
+if(SOC_VERSION MATCHES "^ascend950")
+  include(csrc/attention/kimi_mm_reducescatter/torch_adapter.cmake)
 endif()
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.

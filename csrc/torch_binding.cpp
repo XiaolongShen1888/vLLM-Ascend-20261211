@@ -29,6 +29,7 @@
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include <torch_npu/csrc/npu/Module.h>
 #include "ops.h"
+#include "attention/kimi_mm_reducescatter/torch_adapter.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
@@ -2905,14 +2906,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
     ops.def("kimi_mm_reducescatter(Tensor weight, str hcom, Tensor? input=None, Tensor(a!)? out=None, "
-            "*, int workspace_id=0) -> Tensor(a!)?");
+            "*, int workspace_id=0, int group_size=0) -> Tensor(a!)?");
 #ifdef VLLM_ASCEND_ENABLE_KIMI_HCCL_BOOTSTRAP
     ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, &vllm_ascend::kimi_mm_reducescatter);
     // A rank with an ineligible CPU weight still joins the group eligibility handshake.
     ops.impl("kimi_mm_reducescatter", torch::kCPU, &vllm_ascend::kimi_mm_reducescatter);
 #else
     const auto unavailable = [](const at::Tensor&, const std::string&, const std::optional<at::Tensor>&,
-                                std::optional<at::Tensor>, int64_t) -> std::optional<at::Tensor> { return std::nullopt; };
+                                std::optional<at::Tensor>, int64_t, int64_t) -> std::optional<at::Tensor> { return std::nullopt; };
     ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, unavailable);
     ops.impl("kimi_mm_reducescatter", torch::kCPU, unavailable);
 #endif

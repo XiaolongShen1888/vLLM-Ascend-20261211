@@ -36,9 +36,12 @@ check_cxx_source_compiles("
   int main() {
     char key[256] = {};
     int32_t pid = 0;
+    int64_t cores = 0;
     void* imported = nullptr;
     return aclrtIpcMemGetExportKey(nullptr, 0, key, sizeof(key), ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION)
         + aclrtIpcMemSetAttr(key, ACL_RT_IPC_MEM_ATTR_ACCESS_LINK, 3)
+        + aclrtGetDeviceInfo(0, ACL_DEV_ATTR_AICORE_CORE_NUM, &cores)
+        + aclrtGetDeviceInfo(0, ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores)
         + aclrtDeviceGetBareTgid(&pid)
         + aclrtIpcMemSetImportPid(key, &pid, 1)
         + aclrtIpcMemImportByKey(&imported, key, ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS)
@@ -46,22 +49,6 @@ check_cxx_source_compiles("
   }
 " HAVE_KIMI_MM_REDUCESCATTER_APIS)
 cmake_pop_check_state()
-if(NOT HAVE_KIMI_MM_REDUCESCATTER_APIS OR NOT EXISTS "${ASCEND_HOME_PATH}/bin/bisheng")
-  return()
+if(HAVE_KIMI_MM_REDUCESCATTER_APIS)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER)
 endif()
-
-set(kimi_kernel_src "${CMAKE_CURRENT_LIST_DIR}/kimi_mm_reducescatter.asc")
-set(kimi_kernel_obj "${CMAKE_CURRENT_BINARY_DIR}/kimi_mm_reducescatter.o")
-add_custom_command(
-  OUTPUT "${kimi_kernel_obj}"
-  COMMAND "${ASCEND_HOME_PATH}/bin/bisheng" -x asc --npu-arch=dav-3510 -O3 -fPIC
-          -Wno-deprecated-declarations "-I${CMAKE_CURRENT_LIST_DIR}"
-          -c "${kimi_kernel_src}" -o "${kimi_kernel_obj}"
-  DEPENDS "${kimi_kernel_src}" "${CMAKE_CURRENT_LIST_DIR}/kimi_mm_reducescatter.h"
-  VERBATIM
-)
-
-set_source_files_properties("${kimi_kernel_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-target_sources(vllm_ascend_C PRIVATE "${kimi_kernel_obj}")
-target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER)
-target_link_libraries(vllm_ascend_C PRIVATE ascendc_runtime runtime profapi)

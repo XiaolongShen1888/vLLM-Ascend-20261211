@@ -3,9 +3,7 @@
 #define ASCENDC_CUBE_ONLY
 #include "kernel_operator.h"
 #include <lib/matmul_intf.h>
-#include <acl/acl_rt.h>
-#include <tiling/platform/platform_ascendc.h>
-#include "kimi_mm_reducescatter.h"
+#include "kimi_mm_reducescatter_tiling_data.h"
 #if defined(__CCE_AICORE__) && (__NPU_ARCH__ == 3510)
 #include "c_api/sync/sync.h"
 #include "tensor_api/tensor.h"
@@ -910,13 +908,25 @@ __aicore__ inline void KimiZeroPaddedOutput(GM_ADDR output, uint64_t beginRow, u
 
 #endif  // __CCE_AICORE__ && __NPU_ARCH__ == 3510
 
-extern "C" __global__ __mix__(1, 2) void kimi_mm_reducescatter(
-    GM_ADDR input, GM_ADDR fullWeight, GM_ADDR symmetricData, GM_ADDR meta, GM_ADDR output,
-    uint64_t m, uint64_t outputRows, uint32_t rank, uint32_t rankCount, uint32_t inputSize,
-    uint64_t slotBytes, uint64_t readyOff, uint64_t doneOff,
-    KimiMixRoute route, KimiCubePolicy policy, uint32_t leftWidth)
+extern "C" __global__ __aicore__ void kimi_mm_reducescatter(
+    GM_ADDR input, GM_ADDR fullWeight, GM_ADDR output, GM_ADDR symmetricData, GM_ADDR meta,
+    GM_ADDR workspace, GM_ADDR tiling)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(KimiMmReducescatterTilingData);
 #if defined(__CCE_AICORE__) && (__NPU_ARCH__ == 3510)
+    GET_TILING_DATA(plan, tiling);
+    const auto m = plan.m;
+    const auto outputRows = plan.outputRows;
+    const auto rank = plan.rank;
+    const auto rankCount = plan.rankCount;
+    const auto inputSize = plan.inputSize;
+    const auto slotBytes = plan.slotBytes;
+    const auto readyOff = plan.readyOff;
+    const auto doneOff = plan.doneOff;
+    const auto route = static_cast<KimiMixRoute>(plan.route);
+    const auto policy = static_cast<KimiCubePolicy>(plan.policy);
+    const auto leftWidth = plan.leftWidth;
     InitSocState();
     if (rankCount == 2) {
         KimiProjectPipeline<2>(input, fullWeight, symmetricData, meta, output, m / 2, outputRows,
@@ -991,26 +1001,3 @@ extern "C" __global__ __mix__(1, 2) void kimi_mm_reducescatter(
     }
 #endif
 }
-
-#ifndef __CCE_KT_TEST__
-extern "C" bool kimi_mm_reducescatter_has_required_cores()
-{
-    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance(aclrtGetSocName());
-    return platform != nullptr && platform->GetCoreNumAic() >= kKimiCubeCores &&
-        platform->GetCoreNumAiv() >= kKimiVectorCores;
-}
-
-extern "C" int launch_kimi_mm_reducescatter(
-    void* stream, void* input, void* weight, void* symmetricData, void* meta, void* output,
-    uint64_t m, uint64_t outputRows, uint32_t rank, uint32_t rankCount, uint32_t inputSize,
-    uint64_t slotBytes, uint64_t readyOff, uint64_t doneOff,
-    KimiMixRoute route, KimiCubePolicy policy, uint32_t leftWidth)
-{
-    kimi_mm_reducescatter<<<kKimiCubeCores, nullptr, stream>>>(
-        static_cast<uint8_t*>(input), static_cast<uint8_t*>(weight), static_cast<uint8_t*>(symmetricData),
-        static_cast<uint8_t*>(meta), static_cast<uint8_t*>(output), m, outputRows, rank, rankCount, inputSize,
-        slotBytes, readyOff,
-        doneOff, route, policy, leftWidth);
-    return ACL_SUCCESS;
-}
-#endif

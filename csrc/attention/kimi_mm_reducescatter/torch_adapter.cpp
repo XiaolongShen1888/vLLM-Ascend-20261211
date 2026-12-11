@@ -7,7 +7,6 @@
 #include <hccl/hccl_comm.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
 
 #include <algorithm>
 #include <array>
@@ -25,9 +24,11 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kimi_mm_reducescatter.h"
+#include <torch_npu/csrc/aten/common/from_blob.h>
+
+#include "torch_adapter.h"
 #include "../../aclnn_torch_adapter/NPUBridge.h"
-#include "../../ops.h"
+#include "../../aclnn_torch_adapter/op_api_common.h"
 
 namespace vllm_ascend {
 namespace {
@@ -102,6 +103,9 @@ struct KimiMMReduceScatterWorkspace {
 
     void* local_sym = nullptr;
     void* meta_dev = nullptr;
+    Tensor local_sym_tensor;
+    Tensor meta_tensor;
+    Tensor empty_shard;
     KimiMMReduceScatterComm meta_host{};
 
     char export_key[kIpcKeyBytes]{};
@@ -152,16 +156,18 @@ bool exportWorkspace(KimiMMReduceScatterWorkspace& ctx, const HcclBootstrap& boo
 {
     ctx.rank = bootstrap.rank;
     ctx.rank_count = bootstrap.rank_count;
-    ctx.slot_data_bytes = kKimiSlotBytes * ctx.rank_count / kKimiMaxRankCount;
+    ctx.slot_data_bytes = KimiSlotBytes(ctx.rank_count);
     ctx.ready_flag_off = kKimiSlotCount * ctx.slot_data_bytes;
-    ctx.done_flag_off = ctx.ready_flag_off + 4096ULL;
+    ctx.done_flag_off = ctx.ready_flag_off + kKimiFlagHalfBytes;
     ctx.sym_total_bytes = ctx.ready_flag_off + kKimiFlagRegionBytes;
 
     aclError ret = aclrtGetDevice(&ctx.device_id);
-    if (ret != ACL_SUCCESS) {
-        return false;
-    }
-    if (!kimi_mm_reducescatter_has_required_cores()) {
+    int64_t cubeCores = 0;
+    int64_t vectorCores = 0;
+    if (ret != ACL_SUCCESS ||
+        aclrtGetDeviceInfo(ctx.device_id, ACL_DEV_ATTR_AICORE_CORE_NUM, &cubeCores) != ACL_SUCCESS ||
+        aclrtGetDeviceInfo(ctx.device_id, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vectorCores) != ACL_SUCCESS ||
+        cubeCores < kKimiCubeCores || vectorCores < kKimiVectorCores) {
         return false;
     }
     ret = aclrtMalloc(&ctx.local_sym, ctx.sym_total_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
@@ -232,25 +238,6 @@ bool isPackedKimiWeight(const Tensor& weight)
         dims.size() == 4 && dims[0] == weight.size(1) / kNzBlock && dims[1] == weight.size(0) / kNzBlock &&
         dims[2] == kNzBlock && dims[3] == kNzBlock &&
         reinterpret_cast<uintptr_t>(weight.data_ptr()) % (kNzBlock * sizeof(at::BFloat16)) == 0;
-}
-
-struct DecodePlan {
-    KimiMixRoute route;
-    KimiCubePolicy policy;
-    uint32_t left_columns;
-};
-
-// Small and large shapes share the full-width GEMM followed by one reduction.
-constexpr DecodePlan decodePlan(uint64_t m)
-{
-    if (m <= 256 || m > 512) {
-        return {KimiMixRoute::FullDirectUb, KimiCubePolicy::Compact, kKimiHiddenSize};
-    }
-    if (m <= 384) {
-        const auto policy = m >= 320 ? KimiCubePolicy::SkewDeepRows : KimiCubePolicy::Compact;
-        return {KimiMixRoute::Pipe2, policy, m == 248 ? kKimiHiddenSize / 2 : 3072U};
-    }
-    return {KimiMixRoute::Pipe2, KimiCubePolicy::SkewDeepRows, 3072};
 }
 
 Tensor formatCast(const Tensor& weight, int64_t format)
@@ -465,6 +452,17 @@ std::shared_ptr<KimiMMReduceScatterContext> prepareContext(
     bool ready = existingWorkspace || connectPeers(*ctx->workspace, bootstrap);
     if (ready) {
         try {
+            if (!existingWorkspace) {
+                // The workspace owns the exported allocations through graph replay.
+                // The Torch tensors only describe their existing device storage.
+                auto& sharedWorkspace = *ctx->workspace;
+                const auto wrap = [&](void* addr, int64_t bytes) {
+                    return at_npu::native::from_blob(addr, {bytes}, {1}, 0, [](void*) {}, options, device);
+                };
+                sharedWorkspace.local_sym_tensor = wrap(sharedWorkspace.local_sym, sharedWorkspace.sym_total_bytes);
+                sharedWorkspace.meta_tensor = wrap(sharedWorkspace.meta_dev, sizeof(KimiMMReduceScatterComm));
+                sharedWorkspace.empty_shard = at::empty({1, kKimiHiddenSize}, weight.options());
+            }
             if (weight.size(1) == kKimiHiddenSize) {
                 // Retain the same storage with independent tensor metadata for captured graphs.
                 ctx->full_weight = weight.detach();
@@ -530,11 +528,12 @@ std::shared_ptr<KimiMMReduceScatterContext> contextFor(const Tensor& weight, con
 
 std::optional<at::Tensor> kimi_mm_reducescatter(
     const at::Tensor& weight, const std::string& hcom,
-    const std::optional<at::Tensor>& activation, std::optional<at::Tensor> output, int64_t workspaceId)
+    const std::optional<at::Tensor>& activation, std::optional<at::Tensor> output, int64_t workspaceId, int64_t groupSize)
 {
 #ifndef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
     (void)activation;
     (void)output;
+    (void)groupSize;
     (void)contextFor(weight, hcom, workspaceId);
     return std::nullopt;
 #else
@@ -543,6 +542,8 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
         return std::nullopt;
     }
     const auto& workspace = *ctx->workspace;
+    TORCH_CHECK(groupSize == 0 || groupSize == workspace.rank_count,
+                "Kimi O projection group_size must match the HCCL communicator");
     const auto& input = *activation;
     if (input.dim() != 2 || input.size(1) != ctx->input_size || input.scalar_type() != at::kBFloat16 ||
         input.device() != ctx->full_weight.device() || !input.is_contiguous() || input.size(0) <= 0) {
@@ -552,17 +553,6 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     if (m % workspace.rank_count != 0 && (workspace.rank_count != kKimiMaxRankCount || m <= kKimiTileRows)) {
         return std::nullopt;
     }
-    const auto plan = decodePlan(m);
-    const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
-    const bool usesPanelPipeline = workspace.rank_count != kKimiMaxRankCount || m > kKimiTileRows;
-    const uint64_t columns = usesPanelPipeline ? kKimiPipelinePanelWidth
-        : (fullWidth ? kKimiHiddenSize : kKimiHiddenSize - plan.left_columns);
-    const uint64_t tileRows = usesPanelPipeline
-        ? workspace.rank_count * kKimiPipelinePanelRowsPerRank
-        : m;
-    TORCH_CHECK(tileRows * columns * sizeof(at::BFloat16) <= workspace.slot_data_bytes,
-                "The projection tile exceeds its Direct-UB slot");
-
     const int64_t rows = (m + workspace.rank_count - 1) / workspace.rank_count;
     using GetFormat = int64_t(const Tensor&);
     static auto getFormat = c10::Dispatcher::singleton().findSchemaOrThrow("npu::get_npu_format", "").typed<GetFormat>();
@@ -581,18 +571,12 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     }
 
     c10_npu::NPUGuard guard(input.device());
-    const auto stream = c10_npu::getCurrentNPUStream();
-    const Tensor destination = out;
-    const auto outputRows = static_cast<uint64_t>(out.size(0));
-    at_npu::native::OpCommand::RunOpApiV2(
-        "kimi_mm_reducescatter", [stream, input, destination, ctx, m, outputRows, plan]() -> int {
-            const auto& workspace = *ctx->workspace;
-            return launch_kimi_mm_reducescatter(
-                stream.stream(false), input.data_ptr(), ctx->full_weight.data_ptr(), workspace.local_sym,
-                workspace.meta_dev, destination.data_ptr(), m, outputRows, workspace.rank, workspace.rank_count,
-                ctx->input_size, workspace.slot_data_bytes, workspace.ready_flag_off, workspace.done_flag_off,
-                plan.route, plan.policy, plan.left_columns);
-        });
+    const auto rank = static_cast<int64_t>(workspace.rank);
+    const auto rankCount = static_cast<int64_t>(workspace.rank_count);
+    const auto outputRows = out.size(0);
+    const auto& result = outputRows == 0 ? workspace.empty_shard : out;
+    EXEC_NPU_CMD(aclnnKimiMmReducescatter, input, ctx->full_weight, rank, rankCount, outputRows,
+                 result, workspace.local_sym_tensor, workspace.meta_tensor);
     return out;
 #endif
 }

@@ -1,3 +1,4 @@
+#include "attention/kimi_mm_reducescatter/torch_adapter.h"
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -1785,9 +1786,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Fake execution takes the existing fallback because it cannot establish IPC eligibility.
-    ops.impl("kimi_mm_reducescatter",
-             [](const at::Tensor&, const std::string&, const std::optional<at::Tensor>&,
-                std::optional<at::Tensor>, int64_t) -> std::optional<at::Tensor> { return std::nullopt; });
+    ops.impl("kimi_mm_reducescatter", &vllm_ascend::kimi_mm_reducescatter_meta);
     ops.impl("get_physical_device_id", &vllm_ascend::meta::get_physical_device_id_meta);
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);

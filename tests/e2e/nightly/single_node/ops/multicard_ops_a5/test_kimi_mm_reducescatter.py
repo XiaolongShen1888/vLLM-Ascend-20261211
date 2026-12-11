@@ -22,7 +22,7 @@ _N = 7168
 _NZ = 29
 _UNWRITTEN = 123
 _HCCL_TIMEOUT = timedelta(seconds=90)
-_WORKER_TIMEOUT = 210
+_WORKER_TIMEOUT = 420
 
 
 @dataclass
@@ -34,16 +34,20 @@ class Projection:
     output: torch.Tensor
 
 
-def _make_projection(rank, size, group, *, m=_M, weight_layout="dense"):
+def _make_projection(rank, size, group, *, m=_M, k=_K, weight_layout="dense", nchw=False):
     options = {"dtype": torch.bfloat16, "device": "npu"}
-    w = torch.randn((_N, _K), **options) * 0.015625
-    x = torch.randn((m, _K), **options)
-    packed = torch_npu.npu_format_cast(w.t().contiguous(), _NZ)
-    weight = packed if weight_layout == "nz_kn" else w
-    if weight_layout == "nz_nk":
+    w = torch.randn((_N, k), **options) * 0.015625
+    x = torch.randn((m, k), **options)
+    weight = w
+    if weight_layout == "nz_kn":
+        weight = torch_npu.npu_format_cast(w.t().contiguous(), _NZ)
+    elif weight_layout == "nz_nk":
         weight = torch_npu.npu_format_cast(w, _NZ)
+    if nchw:
+        x = torch_npu.npu_format_cast(x.view(1, 1, m, k), 0).view(m, k)
+        assert torch_npu.get_npu_format(x) == 0
     rows = (m + size - 1) // size
-    partial = torch.mm(x, packed)
+    partial = torch.nn.functional.linear(x, w)
     if rows * size != m:
         partial = torch.nn.functional.pad(partial, (0, 0, 0, rows * size - m))
     reference = torch.empty((rows, _N), **options)
@@ -51,7 +55,7 @@ def _make_projection(rank, size, group, *, m=_M, weight_layout="dense"):
     storage = torch.full_like(reference, _UNWRITTEN)
     # Each rank owns its output prefix. Unequal valid row counts still use
     # the same communication tile geometry and full rank-sized shard.
-    return Projection(weight, x, reference, storage, storage[: rows - rank % 3 - 1])
+    return Projection(weight, x, reference, storage, storage[: max(0, rows - rank % 3 - 1)])
 
 
 def _run_projection(op, hcom, layer, workspace_id):
@@ -63,8 +67,10 @@ def _check_output(layer, sign=1):
     rows = layer.output.size(0)
     expected = layer.reference[:rows].float() * sign
     diff = layer.output.float() - expected
-    error = (diff.square().sum() / expected.square().sum()).sqrt()
-    assert float(error.item()) < 0.015
+    if rows:
+        error = (diff.square().sum() / expected.square().sum()).sqrt()
+        assert float(error.item()) < 0.015
+        torch.testing.assert_close(layer.output.float(), expected, atol=0.18, rtol=0.025)
     assert torch.all(layer.storage[rows:] == _UNWRITTEN).item()
 
 
@@ -80,7 +86,7 @@ def _capture(op, hcom, layers, workspace_id, stream):
 def _worker(rank, size, port):
     torch.npu.set_device(rank)
     torch.set_num_threads(1)
-    assert enable_custom_op(), "vLLM Ascend custom ops must load on the A5 PR runner"
+    assert enable_custom_op(), "vLLM Ascend custom ops must load on the A5 nightly runner"
     dist.init_process_group(
         "hccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=size, timeout=_HCCL_TIMEOUT
     )
@@ -94,7 +100,10 @@ def _worker(rank, size, port):
         op = torch.ops._C_ascend.kimi_mm_reducescatter
         torch.manual_seed(7289 + rank)
         layers = [_make_projection(rank, size, group, weight_layout=layout) for layout in ("dense", "nz_nk", "nz_kn")]
-        tail_layers = [_make_projection(rank, size, group, m=m) for m in (128, 776)]
+        tail_layers = [
+            _make_projection(rank, size, group, m=128, nchw=True),
+            _make_projection(rank, size, group, m=769 if size == 8 else 776),
+        ]
         # A separate id on the same group and the same id on another group
         # each have their own slot flags and addresses.
         lane_layer = _make_projection(rank, size, group)
@@ -106,8 +115,20 @@ def _worker(rank, size, port):
                 _run_projection(op, comm, layer, lane)
                 _check_output(layer)
 
+        # Probe Decode transitions, odd prefill shards and a prefill beyond 16K.
+        aligned = (size, 128, 256, 264, 320, 384, 512, 520, 768, 776, 4096, 8192, 16384)
+        tails = (769, 4097, 8193, 16385) if size == 8 else (4096 + size, 8192 + size, 16384 + size)
+        for m in (*aligned, *tails):
+            layer = _make_projection(rank, size, group, m=m)
+            _run_projection(op, hcom, layer, 1)
+            _check_output(layer)
+        if size < 8:
+            wide = _make_projection(rank, size, group, k=8 * _K // size, m=384, weight_layout="nz_kn")
+            _run_projection(op, hcom, wide, 1)
+            _check_output(wide)
+
         valid = layers[0]
-        default_out = op(valid.weight, hcom, valid.x)
+        default_out = op(valid.weight, hcom, valid.x, group_size=size)
         assert default_out is not None and default_out.shape == valid.reference.shape
         torch.testing.assert_close(default_out[: valid.output.size(0)], valid.output, atol=0, rtol=0)
         assert op(valid.weight, hcom, valid.x[:-1], workspace_id=1) is None
@@ -156,9 +177,20 @@ def _worker(rank, size, port):
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="requires Ascend A5")
-@pytest.mark.parametrize("size", (2, 4))
+@pytest.mark.parametrize("size", (2, 4, 8))
 def test_kimi_mm_reducescatter(size):
-    assert torch.npu.device_count() >= size, "the A5 PR runner must expose the requested group"
+    assert enable_custom_op(), "A5 must load vLLM Ascend custom ops"
+    op = torch.ops._C_ascend.kimi_mm_reducescatter
+    assert torch.npu.device_count() >= size, "the A5 nightly runner must expose the requested group"
+
+    # Check the registration contract before creating any HCCL processes.
+    x = torch.empty((384, _K), device="meta", dtype=torch.bfloat16)
+    w = torch.empty((_N, _K), device="meta", dtype=torch.bfloat16)
+    out = torch.empty((384 // size, _N), device="meta", dtype=torch.bfloat16)
+    assert op(w, "meta", x, out, group_size=size) is out
+    assert op(w, "meta", x, group_size=size).shape == out.shape
+    assert op(w, "meta") is None
+
     context = mp.spawn(_worker, args=(size, get_open_port()), nprocs=size, join=False)
     deadline = monotonic() + _WORKER_TIMEOUT
     try:
