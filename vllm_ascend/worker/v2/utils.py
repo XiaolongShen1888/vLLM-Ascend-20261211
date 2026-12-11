@@ -19,7 +19,6 @@ from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -278,9 +277,9 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
     AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
 
 
-def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Assign live ring pages to dummy requests for V4.1 graph runs."""
-    if ring_state_update_skipped():
+def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int, *, valid_state_slots: bool = False) -> None:
+    """Assign live ring pages to dummy requests only when valid state slots are requested."""
+    if not valid_state_slots:
         return
     for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
         if not is_circular_kv_cache_spec(get_group_layout(group)):

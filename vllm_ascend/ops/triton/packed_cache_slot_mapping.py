@@ -13,7 +13,6 @@ from vllm.triton_utils import tl, triton
         "num_tokens",
         "num_actual_reqs",
         "num_actual_tokens",
-        "skip_update",
     ]
 )
 def _build_packed_cache_slot_mapping_kernel(
@@ -25,7 +24,6 @@ def _build_packed_cache_slot_mapping_kernel(
     num_tokens,
     num_actual_reqs,
     num_actual_tokens,
-    skip_update,
     slot_stride,
     position_stride,
     query_start_stride,
@@ -50,7 +48,7 @@ def _build_packed_cache_slot_mapping_kernel(
             mask=mask,
             other=0,
         ).to(tl.int64)
-        valid &= ((positions % 2) == 1) & (skip_update == 0)
+        valid &= (positions % 2) == 1
         physical = slots // 2
     else:
         physical = slots
@@ -74,7 +72,6 @@ def build_packed_cache_slot_mapping(
     page_size: int,
     compress_ratio: int,
     *,
-    skip_update: bool = False,
     coordinates_output: torch.Tensor,
     flat_output: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -97,7 +94,6 @@ def build_packed_cache_slot_mapping(
             num_tokens,
             num_actual_reqs,
             num_actual_tokens,
-            int(skip_update),
             slots.stride(0),
             positions.stride(0),
             query_start_loc.stride(0),
