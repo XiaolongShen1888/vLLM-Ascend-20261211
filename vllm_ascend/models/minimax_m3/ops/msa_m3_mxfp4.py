@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """MXFP4 query/key packing for MiniMax M3 index scoring on Ascend 950."""
 
+from typing import NamedTuple
+
 import torch
 import torch_npu
 
@@ -8,6 +10,16 @@ from vllm_ascend.ops.triton.msa.msa_m3_mxfp4_cache import scatter_mxfp4_cache
 
 _MXFP4_GROUP_SIZE = 32
 _MXFP4_ELEMENTS_PER_BYTE = 2
+
+
+class _PackedIndexQuery(NamedTuple):
+    data: torch.Tensor
+    scales: torch.Tensor
+
+    @property
+    def shape(self) -> torch.Size:
+        """Logical query shape used for per-token lengths in sharded decode."""
+        return torch.Size((*self.data.shape[:-1], self.data.shape[-1] * _MXFP4_ELEMENTS_PER_BYTE))
 
 
 def pack_mxfp4(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -145,7 +157,7 @@ def mxfp4_index_forward(layer, metadata, iq, packed_query, cache):
     decode = prefill = counts = None
     if metadata.num_decodes:
         d = metadata.decode
-        query = (data[:split], scales[:split])
+        query = _PackedIndexQuery(data[:split], scales[:split])
         if getattr(d, "local_seq_lens", None) is None:
             decode, counts = minimax_m3_index_decode(
                 query,

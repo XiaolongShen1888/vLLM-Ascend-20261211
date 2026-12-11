@@ -550,6 +550,15 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
+        self.use_mxfp4 = kv_cache_dtype == "mxfp4"
+        if self.use_mxfp4 and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise ValueError("MSAIndexScore A4C4 requires Ascend 950 hardware")
+        if self.use_mxfp4:
+            if index_head_dim not in (64, 128):
+                raise ValueError("MSAIndexScore MXFP4 requires index head dimension 64 or 128")
+            if not _CANN_INDEX_SCORE_AVAILABLE:
+                raise ValueError("MSAIndexScore MXFP4 requires the CANN IndexScore metadata path")
+            kv_cache_torch_dtype = torch.uint8
         self.num_kv_heads = num_kv_heads
         self.scale = scale
         self.topk_blocks = topk_blocks
@@ -558,16 +567,6 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         self.local_blocks = local_blocks
         self.num_index_heads = num_index_heads
         self.index_head_dim = index_head_dim
-        self.use_mxfp4 = get_current_vllm_config().attention_config.indexer_kv_dtype == "mxfp4"
-        if self.use_mxfp4 and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
-            raise ValueError("MSAIndexScore A4C4 requires Ascend 950 hardware")
-        if self.use_mxfp4:
-            if index_head_dim not in (64, 128):
-                raise ValueError("MSAIndexScore MXFP4 requires index head dimension 64 or 128")
-            if not _CANN_INDEX_SCORE_AVAILABLE:
-                raise ValueError("MSAIndexScore MXFP4 requires the CANN IndexScore metadata path")
-            kv_cache_dtype = "mxfp4"
-            kv_cache_torch_dtype = torch.uint8
         self.index_cache = AscendMiniMaxM3IndexerCache(
             head_dim=index_head_dim,
             prefix=f"{prefix}.index_cache",
@@ -744,6 +743,8 @@ class AscendMiniMaxM3Indexer(nn.Module):
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
+        if get_current_vllm_config().attention_config.indexer_kv_dtype == "mxfp4":
+            kv_cache_dtype = "mxfp4"
         self.impl = AscendMiniMaxM3IndexerImpl(
             num_kv_heads=num_kv_heads,
             scale=scale,
