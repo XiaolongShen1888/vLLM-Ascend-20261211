@@ -121,7 +121,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
 )
-from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
+from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quantize_index_int8
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -396,7 +396,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             scale_slots.reshape(-1, 1),
             scale.reshape(-1, 1),
         )
-        value_int8 = (value / self.int8_v_scale.to(value.dtype)).round().clamp(-127, 127).to(torch.int8)
+        # Divide in FP32 (bf16/fp32 promotion): the operator restores with the
+        # same unrounded FP32 table, so the division must see it unrounded —
+        # a bf16 downcast would bias dequantized V once calibrated scales
+        # dock, and the fused kernel divides in FP32 too.
+        value_int8 = (value / self.int8_v_scale).round().clamp(-127, 127).to(torch.int8)
         return key_int8.view_as(key), value_int8
 
     def get_attn_backend(self) -> type[AscendMiniMaxM3SparseBackend]:
@@ -541,7 +545,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
-            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and positions.ndim == 1
@@ -569,10 +573,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
-        key_cache, value_cache = self.kv_cache
-        index_cache = self.indexer.index_cache.kv_cache
-        if isinstance(index_cache, (tuple, list)):
-            index_cache = index_cache[0]
+        key_cache, value_cache = self.kv_cache[:2]
+        index_pair = self.indexer.index_cache.kv_cache
+        index_cache = index_pair[0] if isinstance(index_pair, (tuple, list)) else index_pair
+        # INT8 C8 caches: quantize K/V/index K in-kernel and write the FP32
+        # ledgers in the same launch, replacing the separate dynamic-quant +
+        # scatter chain of _insert_kv.
+        kv_int8 = key_cache.dtype == torch.int8
+        index_int8 = index_cache.dtype == torch.int8
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -596,6 +604,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # backends retain their existing BF16 query contract.
             query_fp8=key_cache.dtype == torch.float8_e4m3fn
             and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
+            # _index_key_scale raises a clear error on a bare int8 tensor
+            # (which has no scale companion) instead of failing the kernel
+            # wrapper's paired-mode assertion downstream.
+            index_scale=_index_key_scale(index_pair) if index_int8 else None,
+            # the packed scale lane view from get_packed_cache_layout keeps a
+            # trailing singleton dim; the kernel asserts a strict 3D scale
+            k_scale=self.kv_cache[2].squeeze(-1) if kv_int8 else None,
+            v_scale=self.int8_v_scale if kv_int8 else None,
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
