@@ -12,7 +12,11 @@ from vllm_ascend.models.qwen4_exp import qsa
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, fused):
-    from vllm_ascend.ops.triton.qwen4_exp import prepare_qsa_visible_lengths_triton as ops
+    import sys
+    from types import ModuleType
+
+    ops = ModuleType("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton")
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
 
     calls = []
 
@@ -421,3 +425,43 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     assert events == ["fused", "ring", "ring"]
     assert fused.call_args.kwargs["compressed_cache"] is compressed
     layer.normalize_compressed_keys.assert_not_called()
+
+
+@pytest.mark.parametrize("selection_width", [259, 131])
+def test_step_metadata_prepares_new_union_contract_with_shared_lengths(selection_width):
+    from unittest.mock import Mock
+
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(
+            compressed_key_cache=SimpleNamespace(prefix="compressed"),
+            index_n_heads=2,
+            index_head_dim=128,
+            compress_ratio=4,
+            token_topk=1024,
+        ),
+        topk_indices_buffer=torch.empty(2, selection_width, dtype=torch.int32),
+    )
+    builder = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={"main": layer}),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
+        ),
+        _prepare_request_layout=Mock(),
+    )
+    plan = build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
+    main = SimpleNamespace(qsa_request_plan=plan, block_table=torch.zeros(1, 2, dtype=torch.int32))
+    compressed = SimpleNamespace(seq_lens=torch.tensor([9], dtype=torch.int32), query_start_loc=torch.tensor([0, 2]))
+    prepared_ids = set()
+    qsa.AscendQSAMetadataBuilder.prepare_step_metadata(
+        builder, {"main": main, "compressed": compressed}, ["main"], 2, prepared_ids
+    )
+    prepared = main.qsa_request_plan.prepared_union_batches[0]
+    torch.testing.assert_close(prepared.sparse_counts, torch.full((1, 2), selection_width - 3, dtype=torch.int32))
+    torch.testing.assert_close(prepared.cu_q, torch.tensor([0, 2], dtype=torch.int64))
+    assert prepared.fixed_q_length == 2 and prepared.fixed_kv_length == 9
+    torch.testing.assert_close(compressed.qsa_compressed_lengths[:1], torch.tensor([2], dtype=torch.int32))
+    torch.testing.assert_close(compressed.qsa_residual_lengths[:1], torch.tensor([1], dtype=torch.int32))
+    assert id(main) in prepared_ids
+    builder._prepare_request_layout.assert_called_once()
