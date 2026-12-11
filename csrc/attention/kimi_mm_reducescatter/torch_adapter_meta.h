@@ -8,11 +8,6 @@
 #include "op_kernel/kimi_mm_reducescatter_tiling_data.h"
 
 namespace vllm_ascend {
-std::optional<at::Tensor> kimi_mm_reducescatter(
-    const at::Tensor& weight, const std::string& hcom,
-    const std::optional<at::Tensor>& activation, std::optional<at::Tensor> output, int64_t workspaceId,
-    int64_t groupSize);
-
 inline std::optional<at::Tensor> kimi_mm_reducescatter_meta(
     const at::Tensor& weight, const std::string&, const std::optional<at::Tensor>& input,
     const std::optional<at::Tensor>& out, int64_t, int64_t groupSize)

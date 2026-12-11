@@ -1,4 +1,4 @@
-#include "attention/kimi_mm_reducescatter/torch_adapter.h"
+#include "attention/kimi_mm_reducescatter/torch_adapter_meta.h"
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
