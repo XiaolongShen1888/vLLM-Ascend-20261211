@@ -1637,6 +1637,12 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if not is_kv_consumer:
         return False
 
+    # MoE drafters must agree on skip_drafts across DP ranks. MC2 supports
+    # unequal token counts, but skipping this agreement lets idle ranks omit
+    # draft collectives that active ranks still execute.
+    if getattr(vllm_config, "speculative_config", None) is not None and is_drafter_moe_model(vllm_config):
+        return False
+
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
     # Keep their graph and communication choices coordinated for every FT policy.
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
