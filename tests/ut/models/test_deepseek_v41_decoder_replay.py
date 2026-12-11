@@ -330,3 +330,27 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     for actual, reference, index in zip(aux, regular_aux, selected):
         rows = slice(2, None) if compacted and index >= replay_start else slice(None)
         torch.testing.assert_close(actual[rows], reference[rows])
+
+
+def test_skip_decoder_writes_cut_kv_without_running_decoder_layers():
+    events: list[tuple[str, list[int]]] = []
+
+    def write_batch_kv(hidden, mix, positions, input_ids):
+        events.append(("write_kv", positions.tolist()))
+
+    def run_layers(*states):
+        raise AssertionError("decoder layers must not run when skip_decoder is True")
+
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [], write_batch_kv=write_batch_kv)
+    replay.skip_decoder = True
+    hidden = torch.ones(4, 2, 3)
+    pre_mix = torch.ones(4, 2)
+    positions = torch.arange(4)
+    input_ids = torch.arange(4)
+    image_mask = torch.zeros(4, dtype=torch.bool)
+
+    out_hidden, out_mix = replay(hidden, pre_mix, positions, input_ids, image_mask)
+
+    assert events == [("write_kv", [0, 1, 2, 3])]
+    assert out_hidden.shape == hidden.shape and out_hidden.count_nonzero() == 0
+    assert out_mix.shape == pre_mix.shape and out_mix.count_nonzero() == 0
