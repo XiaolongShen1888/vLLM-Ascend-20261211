@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import typing
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
@@ -81,7 +82,7 @@ if not vllm_version_is("0.34.0"):
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 
-MainKVCacheFormat = Literal["native", "fp8_fallback", "a8c4"]
+MainKVCacheFormat = typing.Literal["native", "fp8_fallback", "a8c4"]
 
 
 @lru_cache
