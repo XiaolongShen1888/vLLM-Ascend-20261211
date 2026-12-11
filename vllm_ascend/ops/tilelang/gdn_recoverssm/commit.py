@@ -3,234 +3,200 @@
 # mypy: disable-error-code="valid-type"
 """Tensor-only acceptance planning and state/convolution commit."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache, partial
+from typing import Any
 
-import tilelang
-import tilelang.ascend.language as T
-from tilelang.ascend.language.kernel import get_thread_binding
+import torch
+from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 
-from .compact import compact_kernel
-from .verify import layout
+from ._jit import (
+    _CommitTableJitKernel,
+    _GDNTileLangJitKernel,
+    device_index_for,
+    dtype_name,
+    flatten_strided,
+    tensor_layout,
+    torch_dtype_from_name,
+)
+from .compact import CompactJitKernel, CompactKey
 
 # Block zero is the reserved vLLM Mamba null page.
 NULL_BLOCK_ID = 0
 
 
-def plan_kernel(desc, batch, capacity, width, window, block_size, mapped, align):
-    sizes, strides, types = zip(*desc)
-
-    @T.prim_func
-    def plan(
-        A: T.Tensor((sizes[0],), types[0]),
-        PageIds: T.Tensor((sizes[1],), types[1]),
-        Offsets: T.Tensor((sizes[2],), types[2]),
-        M: T.Tensor((sizes[3],), types[3]),
-        Table: T.Tensor((sizes[4],), types[4]),
-        N: T.Tensor((sizes[5],), types[5]),
-        P: T.Tensor((6 * capacity,), "int32"),
-    ):
-        with T.Kernel((batch + 31) // 32) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
-            with T.SimtVF(threads=32):
-                row = block * 32 + get_thread_binding(0)
-                if row < batch:
-                    request = T.cast(M[row * strides[3][0]], "int64") if mapped else T.cast(row, "int64")
-                    source = PageIds[row * strides[1][0]]
-                    length = T.min(
-                        window,
-                        T.min(
-                            T.max(A[request * strides[0][0]], 0),
-                            Offsets[(row + 1) * strides[2][0]] - Offsets[row * strides[2][0]],
-                        ),
-                    )
-                    boundary = T.alloc_var("int32", init=0)
-                    recovery = T.alloc_var("int32", init=0)
-                    final = T.alloc_var("int32", init=T.cast(source, "int32"))
-                    if align:
-                        start = T.cast(N[request * strides[5][0]], "int64")
-                        end = start + length
-                        col = T.min(T.max(end - 1, 0) // block_size, width - 1)
-                        final = T.cast(Table[request * strides[4][0] + col * strides[4][-1]], "int32")
-                        boundary_col = start // block_size
-                        next_end = (boundary_col + 1) * block_size
-                        recovery = T.cast(next_end - start, "int32")
-                        if end >= next_end and boundary_col < width:
-                            boundary = T.cast(Table[request * strides[4][0] + boundary_col * strides[4][-1]], "int32")
-                    valid = source > 0 and length > 0
-                    has_boundary = boundary > 0 and recovery > 0
-                    # At an exact block end the boundary page is the final
-                    # destination. It needs only the ordinary final write.
-                    # Preserve boundary metadata for the common compact ABI.
-                    needs_snapshot = has_boundary and boundary != final
-                    P[row] = T.cast(T.if_then_else(valid, length, 0), "int32")
-                    P[capacity + row] = T.cast(T.if_then_else(valid and not needs_snapshot, length, 0), "int32")
-                    P[2 * capacity + row] = T.cast(T.if_then_else(valid and needs_snapshot, length, 0), "int32")
-                    P[3 * capacity + row] = T.if_then_else(valid, final, 0)
-                    P[4 * capacity + row] = T.if_then_else(valid, boundary, 0)
-                    P[5 * capacity + row] = T.if_then_else(valid, recovery, 0)
-
-    return plan
+def static_state_parts_per_task(
+    layers: int,
+    hv: int,
+    value_tile: int,
+    cap: int,
+    group_limit: int = 4,
+) -> int:
+    """Choose a static head-group size independent of runtime batch size."""
+    parts = hv * (128 // value_tile)
+    target_blocks = min(cap, layers * parts) if cap else layers * parts
+    parts_per_task = 1
+    for group in range(2, min(group_limit, parts) + 1):
+        if parts % group == 0 and layers * (parts // group) >= target_blocks:
+            parts_per_task = group
+    return parts_per_task
 
 
-def commit_kernel(
-    batch,
-    layers,
-    pages,
-    hv,
-    window,
-    channels,
-    hist,
-    capacity,
-    index_layout,
-    state_dtype,
-    conv_dtype,
-    ss,
-    rs,
-    align,
-    conv,
-    value_tile=None,
-    threads=512,
-    cap=None,
-):
-    value_tile = (64 if window <= 4 else 32) if value_tile is None else value_tile
-    cap = (64 if window <= 4 else 128) if cap is None else cap
-    size, index_stride, index_dtype = index_layout
-    state_tasks = hv * (128 // value_tile)
-    rows_per_warp_group = threads // 128
-    reg_rows = value_tile // rows_per_warp_group
-    conv_tasks = (channels + threads - 1) // threads if conv else 0
-    per_layer = state_tasks + conv_tasks
-    tasks = batch * layers * per_layer
-    blocks = min(cap, tasks) if cap else tasks
-
-    @T.prim_func
-    def commit(
-        ST: T.Tensor((4 * layers,), "int64"),
-        CT: T.Tensor((4 * layers,), "int64"),
-        PageIds: T.Tensor((size,), index_dtype),
-        P: T.Tensor((6 * capacity,), "int32"),
-    ):
-        with T.Kernel(blocks) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
-            with T.SimtVF(threads=threads):
-                tid = get_thread_binding(0)
-                lane = tid % 128
-                for wave in T.serial((tasks - 1 - block) // blocks + 1):
-                    task = wave * blocks + block
-                    row = task // (layers * per_layer)
-                    layer = (task // per_layer) % layers
-                    part = task % per_layer
-                    count = P[row]
-                    src = T.cast(PageIds[row * index_stride[0]], "int64")
-                    dst = T.cast(P[3 * capacity + row], "int64")
-                    mid = T.cast(P[4 * capacity + row], "int64")
-                    cut = P[5 * capacity + row]
-                    boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
-                    if count > 0 and src > 0 and src < pages and dst > 0 and dst < pages:
-                        if part < state_tasks:
-                            head = part // (128 // value_tile)
-                            v0 = (part % (128 // value_tile)) * value_tile + tid // 128
-                            state = T.make_tensor_from_addr(
-                                ST[0 * layers + layer],
-                                (pages, hv, 128, 128),
-                                state_dtype,
-                                strides=(ST[1 * layers + layer], ss[0], ss[1], ss[2]),
-                            )
-                            replay = T.make_tensor_from_addr(
-                                ST[2 * layers + layer],
-                                (pages, hv, window, 257),
-                                "float32",
-                                strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
-                            )
-                            reg = T.alloc_local((reg_rows,), "float32")
-                            for j in T.unroll(reg_rows):
-                                reg[j] = T.cast(state[src, head, v0 + j * rows_per_warp_group, lane], "float32")
-                            for pos in T.unroll(window) if window <= 4 else T.serial(count):
-                                if window > 4 or pos < count:
-                                    decay = replay[src, head, pos, 256]
-                                    key = replay[src, head, pos, 128 + lane]
-                                    for j in T.unroll(reg_rows):
-                                        reg[j] = (
-                                            reg[j] * decay + replay[src, head, pos, v0 + j * rows_per_warp_group] * key
-                                        )
-                                    if boundary and pos + 1 == cut:
-                                        for j in T.unroll(reg_rows):
-                                            state[mid, head, v0 + j * rows_per_warp_group, lane] = T.cast(
-                                                reg[j], state_dtype
-                                            )
-                            for j in T.unroll(reg_rows):
-                                state[dst, head, v0 + j * rows_per_warp_group, lane] = T.cast(reg[j], state_dtype)
-                        elif conv:
-                            channel = (part - state_tasks) * threads + tid
-                            if channel < channels:
-                                cache = T.make_tensor_from_addr(
-                                    CT[0 * layers + layer],
-                                    (pages, channels, hist + window - 1),
-                                    conv_dtype,
-                                    strides=(
-                                        CT[1 * layers + layer],
-                                        CT[2 * layers + layer],
-                                        CT[3 * layers + layer],
-                                    ),
-                                )
-                                final_hist = T.alloc_local((hist,), conv_dtype)
-                                mid_hist = T.alloc_local((hist,), conv_dtype)
-                                for j in T.unroll(hist):
-                                    final_hist[j] = cache[src, channel, count - 1 + j]
-                                    if boundary:
-                                        mid_hist[j] = cache[src, channel, cut - 1 + j]
-                                if boundary:
-                                    for j in T.unroll(hist):
-                                        cache[mid, channel, j] = mid_hist[j]
-                                for j in T.unroll(hist):
-                                    cache[dst, channel, j] = final_hist[j]
-
-    return commit
+@dataclass(frozen=True)
+class PlanKey:
+    dtypes: tuple[str, ...]
+    strides: tuple[tuple[int, ...], ...]
+    capacity: int
+    width: int
+    window: int
+    block_size: int
+    mapped: bool
+    align: bool
+    grid_blocks: int
 
 
-@lru_cache(maxsize=512)
-def compiled_plan(*config):
-    return tilelang.compile(plan_kernel(*config), target="ascend")
+@dataclass(frozen=True)
+class StateCommitKey:
+    layers: int
+    hv: int
+    window: int
+    capacity: int
+    index_stride: tuple[int, ...]
+    index_dtype: str
+    state_dtype: str
+    ss_inner: tuple[int, int, int]
+    rs_inner: tuple[int, int, int]
+    align: bool
+    block_cap: int
+    value_tile: int
+    parts_per_task: int
 
 
-def state_task_geometry(batch, layers, heads, value_tile, cap, group_limit=4):
-    """Reuse one request/layer metadata load across a bounded head group.
+@dataclass(frozen=True)
+class GenericCommitKey:
+    layers: int
+    hv: int
+    window: int
+    channels: int
+    hist: int
+    capacity: int
+    index_stride: tuple[int, ...]
+    index_dtype: str
+    state_dtype: str
+    conv_dtype: str
+    ss_inner: tuple[int, int, int]
+    rs_inner: tuple[int, int, int]
+    align: bool
+    conv: bool
+    block_cap: int
+    value_tile: int
+    threads: int = 512
 
-    Keep at least the original launch extent and cap the group at four state
-    tiles, avoiding the long-tail imbalance of assigning all heads to a core.
-    """
-    parts = heads * (128 // value_tile)
-    target = min(cap, batch * layers * parts)
-    group = next(
-        g for g in range(min(group_limit, parts), 0, -1) if parts % g == 0 and batch * layers * (parts // g) >= target
+
+def _build_plan(key: PlanKey, *, jit: bool) -> Any:
+    import tilelang
+    import tilelang.ascend.language as T
+    from tilelang.ascend.language.kernel import get_thread_binding
+
+    types = key.dtypes
+    strides = key.strides
+    capacity = key.capacity
+    width = key.width
+    window = key.window
+    block_size = key.block_size
+    mapped = key.mapped
+    align = key.align
+    grid_blocks = key.grid_blocks
+    na, ni, no, nm, nt, nc = T.dynamic("na ni no nm nt nc")
+
+    decorator = (
+        tilelang.jit(
+            target="ascend",
+            execution_backend="tvm_ffi",
+        )
+        if jit
+        else T.prim_func
     )
-    groups = parts // group
-    return group, groups, min(cap, batch * layers * groups)
+
+    @decorator
+    def gdn_recoverssm_plan(
+        A: T.Tensor((na,), types[0]),
+        PageIds: T.Tensor((ni,), types[1]),
+        Offsets: T.Tensor((no,), types[2]),
+        M: T.Tensor((nm,), types[3]),
+        Table: T.Tensor((nt,), types[4]),
+        N: T.Tensor((nc,), types[5]),
+        P: T.Tensor((6 * capacity,), "int32"),
+        batch: T.int32,
+    ):
+        with T.Kernel(grid_blocks) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
+            with T.SimtVF(threads=32):
+                for wave in T.serial((batch + grid_blocks * 32 - 1) // (grid_blocks * 32)):
+                    row = (wave * grid_blocks + block) * 32 + get_thread_binding(0)
+                    if row < batch:
+                        request = T.cast(M[row * strides[3][0]], "int64") if mapped else T.cast(row, "int64")
+                        source = PageIds[row * strides[1][0]]
+                        length = T.min(
+                            window,
+                            T.min(
+                                T.max(A[request * strides[0][0]], 0),
+                                Offsets[(row + 1) * strides[2][0]] - Offsets[row * strides[2][0]],
+                            ),
+                        )
+                        boundary = T.alloc_var("int32", init=0)
+                        recovery = T.alloc_var("int32", init=0)
+                        final = T.alloc_var("int32", init=T.cast(source, "int32"))
+                        if align:
+                            start = T.cast(N[request * strides[5][0]], "int64")
+                            end = start + length
+                            col = T.min(T.max(end - 1, 0) // block_size, width - 1)
+                            final = T.cast(Table[request * strides[4][0] + col * strides[4][-1]], "int32")
+                            boundary_col = start // block_size
+                            next_end = (boundary_col + 1) * block_size
+                            recovery = T.cast(next_end - start, "int32")
+                            if end >= next_end and boundary_col < width:
+                                boundary = T.cast(
+                                    Table[request * strides[4][0] + boundary_col * strides[4][-1]], "int32"
+                                )
+                        valid = source > 0 and length > 0
+                        has_boundary = boundary > 0 and recovery > 0
+                        # At an exact block end the boundary page is the final
+                        # destination. It needs only the ordinary final write.
+                        # Preserve boundary metadata for the common compact ABI.
+                        needs_snapshot = has_boundary and boundary != final
+                        P[row] = T.cast(T.if_then_else(valid, length, 0), "int32")
+                        P[capacity + row] = T.cast(T.if_then_else(valid and not needs_snapshot, length, 0), "int32")
+                        P[2 * capacity + row] = T.cast(T.if_then_else(valid and needs_snapshot, length, 0), "int32")
+                        P[3 * capacity + row] = T.if_then_else(valid, final, 0)
+                        P[4 * capacity + row] = T.if_then_else(valid, boundary, 0)
+                        P[5 * capacity + row] = T.if_then_else(valid, recovery, 0)
+
+    return gdn_recoverssm_plan
 
 
-def state_commit_kernel(
-    batch,
-    layers,
-    pages,
-    hv,
-    window,
-    channels,
-    hist,
-    capacity,
-    index_layout,
-    state_dtype,
-    conv_dtype,
-    ss,
-    rs,
-    align,
-    conv,
-    value_tile=128,
-    threads=256,
-    cap=64,
-):
+def _build_state_commit(key: StateCommitKey, *, jit: bool) -> Any:
+    import tilelang
+    import tilelang.ascend.language as T
+
+    layers = key.layers
+    hv = key.hv
+    window = key.window
+    capacity = key.capacity
+    index_stride = key.index_stride
+    index_dtype = key.index_dtype
+    state_dtype = key.state_dtype
+    ss = key.ss_inner
+    rs = key.rs_inner
+    align = key.align
+    block_cap = key.block_cap
+    value_tile = key.value_tile
+    parts_per_task = key.parts_per_task
     commit_lens_row = 0
     row_group = 4
-    size, index_stride, index_dtype = index_layout
-    parts_per_task, part_groups, blocks = state_task_geometry(batch, layers, hv, value_tile, cap)
-    tasks = batch * layers * part_groups
+    parts = hv * (128 // value_tile)
+    part_groups = parts // parts_per_task
+    ni = T.dynamic("ni")
 
     @T.macro
     def recur(state_ub, smid, records, slot, count, vbase, snapshot):
@@ -289,14 +255,27 @@ def state_commit_kernel(
                         dist="NORM_B16",
                     )
 
-    @T.prim_func
-    def commit(
+    decorator = (
+        tilelang.jit(
+            target="ascend",
+            execution_backend="tvm_ffi",
+            pass_configs={"tl.enable_auto_schedule": False},
+        )
+        if jit
+        else T.prim_func
+    )
+
+    @decorator
+    def gdn_recoverssm_state_commit(
         ST: T.Tensor((4 * layers,), "int64"),
         CT: T.Tensor((4 * layers,), "int64"),
-        PageIds: T.Tensor((size,), index_dtype),
+        PageIds: T.Tensor((ni,), index_dtype),
         P: T.Tensor((6 * capacity,), "int32"),
+        batch: T.int32,
+        pages: T.int32,
     ):
-        with T.Kernel(blocks) as block:  # noqa: SIM117 - preserve TileLang scopes
+        tasks = batch * (layers * part_groups)
+        with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve TileLang scopes
             state_ub = T.alloc_shared((2, value_tile, 128), state_dtype)
             smid = T.alloc_shared((2, value_tile, 128), state_dtype)
             records = T.alloc_shared((2, window, 264), "float32")
@@ -305,183 +284,295 @@ def state_commit_kernel(
             # writeback must finish before that slot is reused two waves later.
             for slot in T.unroll(2):
                 T.ascend_set_flag("MTE3_MTE2", slot)
-            for wave in T.serial((tasks - 1 - block) // blocks + 1):
-                task = wave * blocks + block
-                row = task // (layers * part_groups)
-                layer = (task // part_groups) % layers
-                part_group = task % part_groups
-                count = P[commit_lens_row * capacity + row]
-                if count > 0:
-                    src = T.cast(PageIds[row * index_stride[0]], "int64")
-                    dst = T.cast(P[3 * capacity + row], "int64")
-                    mid = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
-                    cut = P[5 * capacity + row] if align else 0
-                    boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
-                    if src > 0 and src < pages and dst > 0 and dst < pages:
-                        state = T.make_tensor_from_addr(
-                            ST[layer],
-                            (pages, hv, 128, 128),
-                            state_dtype,
-                            strides=(ST[layers + layer], ss[0], ss[1], ss[2]),
-                        )
-                        replay = T.make_tensor_from_addr(
-                            ST[2 * layers + layer],
-                            (pages, hv, window, 257),
-                            "float32",
-                            strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
-                        )
-                        for local_part in T.serial(parts_per_task):
-                            part = part_group * parts_per_task + local_part
-                            head = part // (128 // value_tile)
-                            vbase = (part % (128 // value_tile)) * value_tile
-                            slot = (wave * parts_per_task + local_part) % 2
-                            T.ascend_wait_flag("MTE3_MTE2", slot)
-                            T.copy(state[src, head, vbase : vbase + value_tile, 0:128], state_ub[slot, :, :])
-                            # One strided DMA of the accepted records, not window
-                            # separate copies and not reads of rejected records.
-                            T.copy(replay[src, head, 0:count, 0:257], records[slot, 0:count, 0:257])
-                            T.ascend_set_flag("MTE2_V", slot)
-                            T.ascend_wait_flag("MTE2_V", slot)
-                            if boundary and cut < count:
-                                for snapshot in T.unroll(1, window, explicit=True):
-                                    if cut == snapshot:
-                                        recur(state_ub, smid, records, slot, count, vbase, snapshot)
-                            else:
-                                recur(state_ub, smid, records, slot, count, vbase, 0)
-                            T.ascend_set_flag("V_MTE3", slot)
-                            T.ascend_wait_flag("V_MTE3", slot)
-                            if boundary:
-                                if window == 1:
-                                    T.copy(state_ub[slot, :, :], state[mid, head, vbase : vbase + value_tile, 0:128])
+            for wave in T.serial((tasks + block_cap - 1) // block_cap):
+                task = wave * block_cap + block
+                safe_task = T.min(task, T.max(tasks - 1, 0))
+                row = safe_task // (layers * part_groups)
+                layer = (safe_task // part_groups) % layers
+                part_group = safe_task % part_groups
+                if task < tasks:
+                    count = P[commit_lens_row * capacity + row]
+                    if count > 0:
+                        src = T.cast(PageIds[row * index_stride[0]], "int64")
+                        dst = T.cast(P[3 * capacity + row], "int64")
+                        mid = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
+                        cut = P[5 * capacity + row] if align else 0
+                        boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
+                        if src > 0 and src < pages and dst > 0 and dst < pages:
+                            state = T.make_tensor_from_addr(
+                                ST[layer],
+                                (pages, hv, 128, 128),
+                                state_dtype,
+                                strides=(ST[layers + layer], ss[0], ss[1], ss[2]),
+                            )
+                            replay = T.make_tensor_from_addr(
+                                ST[2 * layers + layer],
+                                (pages, hv, window, 257),
+                                "float32",
+                                strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
+                            )
+                            for local_part in T.serial(parts_per_task):
+                                part = part_group * parts_per_task + local_part
+                                head = part // (128 // value_tile)
+                                vbase = (part % (128 // value_tile)) * value_tile
+                                slot = (wave * parts_per_task + local_part) % 2
+                                T.ascend_wait_flag("MTE3_MTE2", slot)
+                                T.copy(state[src, head, vbase : vbase + value_tile, 0:128], state_ub[slot, :, :])
+                                # One strided DMA of the accepted records, not window
+                                # separate copies and not reads of rejected records.
+                                T.copy(replay[src, head, 0:count, 0:257], records[slot, 0:count, 0:257])
+                                T.ascend_set_flag("MTE2_V", slot)
+                                T.ascend_wait_flag("MTE2_V", slot)
+                                if boundary and cut < count:
+                                    for snapshot in T.unroll(1, window, explicit=True):
+                                        if cut == snapshot:
+                                            recur(state_ub, smid, records, slot, count, vbase, snapshot)
                                 else:
-                                    if cut == count:
+                                    recur(state_ub, smid, records, slot, count, vbase, 0)
+                                T.ascend_set_flag("V_MTE3", slot)
+                                T.ascend_wait_flag("V_MTE3", slot)
+                                if boundary:
+                                    if window == 1:
                                         T.copy(
                                             state_ub[slot, :, :], state[mid, head, vbase : vbase + value_tile, 0:128]
                                         )
                                     else:
-                                        T.copy(smid[slot, :, :], state[mid, head, vbase : vbase + value_tile, 0:128])
-                            T.copy(state_ub[slot, :, :], state[dst, head, vbase : vbase + value_tile, 0:128])
-                            T.ascend_set_flag("MTE3_MTE2", slot)
+                                        if cut == count:
+                                            T.copy(
+                                                state_ub[slot, :, :],
+                                                state[mid, head, vbase : vbase + value_tile, 0:128],
+                                            )
+                                        else:
+                                            T.copy(
+                                                smid[slot, :, :], state[mid, head, vbase : vbase + value_tile, 0:128]
+                                            )
+                                T.copy(state_ub[slot, :, :], state[dst, head, vbase : vbase + value_tile, 0:128])
+                                T.ascend_set_flag("MTE3_MTE2", slot)
             for slot in T.unroll(2):
                 T.ascend_wait_flag("MTE3_MTE2", slot)
 
-    return commit.with_attr("global_symbol", "state_commit_r4_g" + str(parts_per_task))
+    if jit:
+        return gdn_recoverssm_state_commit
+    return gdn_recoverssm_state_commit.with_attr("global_symbol", "state_commit_r4_g" + str(parts_per_task))
 
 
-@lru_cache(maxsize=512)
-def compiled_commit(*config, conv_dim_stride=None, block_cap=64):
-    (
-        batch,
-        layers,
-        pages,
-        hv,
-        window,
-        channels,
-        history,
-        capacity,
-        index_layout,
-        state_dtype,
-        conv_dtype,
-        ss,
-        rs,
-        align,
-        conv,
-    ) = config
-    if window > 4 or state_dtype != "bfloat16" or ss[-2:] != (128, 1) or rs[-1] != 1:
-        generic_kwargs = {}
-        if block_cap != 64:
-            generic_kwargs["cap"] = block_cap if window <= 4 else max(block_cap, 128)
-        return tilelang.compile(
-            commit_kernel(*config, **generic_kwargs),
+def _build_generic_commit(key: GenericCommitKey, *, jit: bool) -> Any:
+    import tilelang
+    import tilelang.ascend.language as T
+    from tilelang.ascend.language.kernel import get_thread_binding
+
+    layers = key.layers
+    hv = key.hv
+    window = key.window
+    channels = key.channels
+    hist = key.hist
+    capacity = key.capacity
+    index_stride = key.index_stride
+    index_dtype = key.index_dtype
+    state_dtype = key.state_dtype
+    conv_dtype = key.conv_dtype
+    ss = key.ss_inner
+    rs = key.rs_inner
+    align = key.align
+    conv = key.conv
+    block_cap = key.block_cap
+    value_tile = key.value_tile
+    threads = key.threads
+    state_tasks = hv * (128 // value_tile)
+    rows_per_warp_group = threads // 128
+    reg_rows = value_tile // rows_per_warp_group
+    conv_tasks = (channels + threads - 1) // threads if conv else 0
+    per_layer = state_tasks + conv_tasks
+    ni = T.dynamic("ni")
+
+    decorator = (
+        tilelang.jit(
             target="ascend",
+            execution_backend="tvm_ffi",
         )
-    state_kwargs = {}
-    if block_cap != 64:
-        state_kwargs["cap"] = block_cap
-    state = tilelang.compile(
-        state_commit_kernel(
-            batch,
-            layers,
-            pages,
-            hv,
-            window,
-            channels,
-            history,
-            capacity,
-            index_layout,
-            state_dtype,
-            conv_dtype,
-            ss,
-            rs,
-            align,
-            False,
-            **state_kwargs,
-        ),
-        target="ascend",
-        pass_configs={"tl.enable_auto_schedule": False},
-    )
-    if not config[14]:
-        return state
-    compact_kwargs = {"shared_dim_stride": conv_dim_stride}
-    if block_cap != 64:
-        compact_kwargs["cap"] = block_cap
-    compact = tilelang.compile(
-        compact_kernel(
-            batch,
-            layers,
-            pages,
-            hv,
-            window,
-            channels,
-            history,
-            capacity,
-            index_layout,
-            state_dtype,
-            conv_dtype,
-            ss,
-            rs,
-            align,
-            conv,
-            **compact_kwargs,
-        ),
-        target="ascend",
-        pass_configs={"tl.enable_auto_schedule": False},
+        if jit
+        else T.prim_func
     )
 
-    def run(*inputs):
-        compact(*inputs)
-        state(*inputs)
+    @decorator
+    def gdn_recoverssm_generic_commit(
+        ST: T.Tensor((4 * layers,), "int64"),
+        CT: T.Tensor((4 * layers,), "int64"),
+        PageIds: T.Tensor((ni,), index_dtype),
+        P: T.Tensor((6 * capacity,), "int32"),
+        batch: T.int32,
+        pages: T.int32,
+    ):
+        tasks = batch * (layers * per_layer)
+        with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
+            with T.SimtVF(threads=threads):
+                tid = get_thread_binding(0)
+                lane = tid % 128
+                for wave in T.serial((tasks + block_cap - 1) // block_cap):
+                    task = wave * block_cap + block
+                    safe_task = T.min(task, T.max(tasks - 1, 0))
+                    row = safe_task // (layers * per_layer)
+                    layer = (safe_task // per_layer) % layers
+                    part = safe_task % per_layer
+                    if task < tasks:
+                        count = P[row]
+                        src = T.cast(PageIds[row * index_stride[0]], "int64")
+                        dst = T.cast(P[3 * capacity + row], "int64")
+                        mid = T.cast(P[4 * capacity + row], "int64")
+                        cut = P[5 * capacity + row]
+                        boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
+                        if count > 0 and src > 0 and src < pages and dst > 0 and dst < pages:
+                            if part < state_tasks:
+                                head = part // (128 // value_tile)
+                                v0 = (part % (128 // value_tile)) * value_tile + tid // 128
+                                state = T.make_tensor_from_addr(
+                                    ST[0 * layers + layer],
+                                    (pages, hv, 128, 128),
+                                    state_dtype,
+                                    strides=(ST[1 * layers + layer], ss[0], ss[1], ss[2]),
+                                )
+                                replay = T.make_tensor_from_addr(
+                                    ST[2 * layers + layer],
+                                    (pages, hv, window, 257),
+                                    "float32",
+                                    strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
+                                )
+                                reg = T.alloc_local((reg_rows,), "float32")
+                                for j in T.unroll(reg_rows):
+                                    reg[j] = T.cast(state[src, head, v0 + j * rows_per_warp_group, lane], "float32")
+                                for pos in T.unroll(window) if window <= 4 else T.serial(count):
+                                    if window > 4 or pos < count:
+                                        decay = replay[src, head, pos, 256]
+                                        key_val = replay[src, head, pos, 128 + lane]
+                                        for j in T.unroll(reg_rows):
+                                            reg[j] = (
+                                                reg[j] * decay
+                                                + replay[src, head, pos, v0 + j * rows_per_warp_group] * key_val
+                                            )
+                                        if boundary and pos + 1 == cut:
+                                            for j in T.unroll(reg_rows):
+                                                state[mid, head, v0 + j * rows_per_warp_group, lane] = T.cast(
+                                                    reg[j], state_dtype
+                                                )
+                                for j in T.unroll(reg_rows):
+                                    state[dst, head, v0 + j * rows_per_warp_group, lane] = T.cast(reg[j], state_dtype)
+                            elif conv:
+                                channel = (part - state_tasks) * threads + tid
+                                if channel < channels:
+                                    cache = T.make_tensor_from_addr(
+                                        CT[0 * layers + layer],
+                                        (pages, channels, hist + window - 1),
+                                        conv_dtype,
+                                        strides=(
+                                            CT[1 * layers + layer],
+                                            CT[2 * layers + layer],
+                                            CT[3 * layers + layer],
+                                        ),
+                                    )
+                                    final_hist = T.alloc_local((hist,), conv_dtype)
+                                    mid_hist = T.alloc_local((hist,), conv_dtype)
+                                    for j in T.unroll(hist):
+                                        final_hist[j] = cache[src, channel, count - 1 + j]
+                                        if boundary:
+                                            mid_hist[j] = cache[src, channel, cut - 1 + j]
+                                    if boundary:
+                                        for j in T.unroll(hist):
+                                            cache[mid, channel, j] = mid_hist[j]
+                                    for j in T.unroll(hist):
+                                        cache[dst, channel, j] = final_hist[j]
 
-    return run
+    return gdn_recoverssm_generic_commit
+
+
+def plan_kernel(key: PlanKey) -> Any:
+    return _build_plan(key, jit=False)
+
+
+def state_commit_kernel(key: StateCommitKey) -> Any:
+    return _build_state_commit(key, jit=False)
+
+
+def generic_commit_kernel(key: GenericCommitKey) -> Any:
+    return _build_generic_commit(key, jit=False)
+
+
+class PlanJitKernel(_GDNTileLangJitKernel[PlanKey]):
+    """AscendTileLangJitKernel wrapper for acceptance commit planning."""
+
+    def _build_jit(self, compile_key: PlanKey) -> Any:
+        return _build_plan(compile_key, jit=True)
+
+    def warmup_inputs(self, compile_key: PlanKey) -> dict[str, Any]:
+        tensors = tuple(make_tilelang_warmup_tensor(torch_dtype_from_name(dt), 16) for dt in compile_key.dtypes)
+        plan = make_tilelang_warmup_tensor(torch.int32, 6 * compile_key.capacity)
+        return {"compile_key": compile_key, "inputs": (*tensors, plan), "batch": 1}
+
+    @kernel_launcher
+    def __call__(
+        self, compile_key: PlanKey, inputs: tuple[Any, ...], batch: int
+    ) -> tuple[tuple[PlanKey], tuple[Any, ...]]:
+        return (compile_key,), (*inputs, batch)
+
+
+class StateCommitJitKernel(_CommitTableJitKernel[StateCommitKey]):
+    """AscendTileLangJitKernel wrapper for vectorized BF16 state commit."""
+
+    def _build_jit(self, compile_key: StateCommitKey) -> Any:
+        return _build_state_commit(compile_key, jit=True)
+
+
+class GenericCommitJitKernel(_CommitTableJitKernel[GenericCommitKey]):
+    """AscendTileLangJitKernel wrapper for general SIMT state/conv commit."""
+
+    def _build_jit(self, compile_key: GenericCommitKey) -> Any:
+        return _build_generic_commit(compile_key, jit=True)
+
+
+@lru_cache(maxsize=16)
+def _default_commit_kernels(
+    device_index: int,
+) -> tuple[PlanJitKernel, StateCommitJitKernel, CompactJitKernel, GenericCommitJitKernel]:
+    del device_index
+    return PlanJitKernel(), StateCommitJitKernel(), CompactJitKernel(), GenericCommitJitKernel()
 
 
 def commit(
-    accepted,
-    indices,
-    offsets,
-    mapping=None,
-    table=None,
-    computed=None,
-    block_size=None,
-    commit_conv=True,
+    accepted: torch.Tensor,
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+    mapping: torch.Tensor | None = None,
+    table: torch.Tensor | None = None,
+    computed: torch.Tensor | None = None,
+    block_size: int | None = None,
+    commit_conv: bool = True,
     *,
-    plan,
-    state_table,
-    conv_table,
-    capacity,
-    pages,
-    hv,
-    num_layers,
-    spec_query_len,
-    channels,
-    history_len,
-    conv_dim_stride,
-    state_layout,
-    block_cap=64,
-):
+    plan: torch.Tensor,
+    state_table: torch.Tensor,
+    conv_table: torch.Tensor,
+    capacity: int,
+    pages: int,
+    hv: int,
+    num_layers: int,
+    spec_query_len: int,
+    channels: int,
+    history_len: int,
+    conv_dim_stride: int | None,
+    state_layout: tuple[str, str, tuple[int, int, int], tuple[int, int, int]],
+    block_cap: int = 64,
+    plan_jit: PlanJitKernel | None = None,
+    state_jit: StateCommitJitKernel | None = None,
+    compact_jit: CompactJitKernel | None = None,
+    generic_jit: GenericCommitJitKernel | None = None,
+) -> None:
     batch = indices.numel()
     if not batch:
         return
+    if plan_jit is None or state_jit is None or compact_jit is None or generic_jit is None:
+        d_plan, d_state, d_compact, d_generic = _default_commit_kernels(device_index_for(plan))
+        plan_jit = plan_jit or d_plan
+        state_jit = state_jit or d_state
+        compact_jit = compact_jit or d_compact
+        generic_jit = generic_jit or d_generic
     align = table is not None
     args = (
         accepted,
@@ -491,66 +582,75 @@ def commit(
         table if align else indices,
         computed if align else indices,
     )
-    desc = tuple(layout(t) for t in args)
-    cfg = (
-        desc,
-        batch,
+    desc = tuple(tensor_layout(t) for t in args)
+    _, strides, dtypes = zip(*desc)
+    grid_blocks = max(1, min((capacity + 31) // 32, block_cap))
+    plan_key = PlanKey(
+        tuple(dtypes),
+        tuple(strides),
         capacity,
-        table.shape[1] if align else 1,
+        table.shape[1] if align and table is not None else 1,
         spec_query_len,
-        block_size if align else 1,
+        int(block_size) if align and block_size is not None else 1,
         mapping is not None,
         align,
+        grid_blocks,
     )
-    inputs = tuple(t.as_strided((d[0],), (1,)) for t, d in zip(args, desc)) + (plan,)
-    compiled_plan(*cfg)(*inputs)
-    dtype, conv_dtype, ss, rs = state_layout
-    commit_cfg = (
-        batch,
-        num_layers,
-        pages,
-        hv,
-        spec_query_len,
-        channels,
-        history_len,
-        capacity,
-        desc[1],
-        dtype,
-        conv_dtype,
-        ss,
-        rs,
-        align,
-        commit_conv,
+    flat_inputs = tuple(flatten_strided(t) for t in args) + (plan,)
+    plan_jit(plan_key, flat_inputs, batch)
+
+    state_dtype, conv_dtype, ss, rs = state_layout
+    _, index_stride, index_dtype = desc[1]
+    if spec_query_len > 4 or state_dtype != "bfloat16" or ss[-2:] != (128, 1) or rs[-1] != 1:
+        value_tile = 64 if spec_query_len <= 4 else 32
+        effective_cap = block_cap if spec_query_len <= 4 else max(block_cap, 128)
+        generic_key = GenericCommitKey(
+            num_layers, hv, spec_query_len, channels, history_len, capacity, index_stride, index_dtype,
+            state_dtype, conv_dtype, ss, rs, align, commit_conv, effective_cap, value_tile,
+        )
+        generic_jit(generic_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
+        return
+
+    if commit_conv:
+        compact_key = CompactKey(
+            num_layers, hv, spec_query_len, channels, history_len, capacity, index_stride, index_dtype,
+            conv_dtype, align, block_cap, conv_dim_stride,
+        )
+        compact_jit(compact_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
+
+    value_tile = 128
+    parts_per_task = static_state_parts_per_task(num_layers, hv, value_tile, block_cap)
+    state_key = StateCommitKey(
+        num_layers, hv, spec_query_len, capacity, index_stride, index_dtype, state_dtype, ss, rs,
+        align, block_cap, value_tile, parts_per_task,
     )
-    commit_kwargs = {"conv_dim_stride": conv_dim_stride}
-    if block_cap != 64:
-        commit_kwargs["block_cap"] = block_cap
-    compiled_commit(
-        *commit_cfg,
-        **commit_kwargs,
-    )(state_table, conv_table, inputs[1], plan)
+    state_jit(state_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
 
 
 def bind_commit(
     *,
-    plan,
-    state_table,
-    conv_table,
-    checkpoint,
-    replay,
-    conv,
-    window,
-    history,
-    conv_dim_stride=None,
-    block_cap=64,
-):
+    plan: torch.Tensor,
+    state_table: torch.Tensor,
+    conv_table: torch.Tensor,
+    checkpoint: torch.Tensor,
+    replay: torch.Tensor,
+    conv: torch.Tensor,
+    window: int,
+    history: int,
+    conv_dim_stride: int | None = None,
+    block_cap: int = 64,
+    plan_jit: PlanJitKernel | None = None,
+    state_jit: StateCommitJitKernel | None = None,
+    compact_jit: CompactJitKernel | None = None,
+    generic_jit: GenericCommitJitKernel | None = None,
+) -> Callable[..., None]:
     if block_cap < 1:
         raise ValueError("invalid block_cap")
     return partial(
         commit,
-        plan=plan.view(-1),
-        state_table=state_table.view(-1),
-        conv_table=conv_table.view(-1),
+        plan=plan.reshape(-1),
+        state_table=state_table.reshape(-1),
+        conv_table=conv_table.reshape(-1),
         capacity=plan.shape[1],
         pages=checkpoint.shape[0],
         hv=checkpoint.shape[1],
@@ -560,10 +660,14 @@ def bind_commit(
         history_len=history,
         conv_dim_stride=conv_dim_stride,
         block_cap=block_cap,
+        plan_jit=plan_jit,
+        state_jit=state_jit,
+        compact_jit=compact_jit,
+        generic_jit=generic_jit,
         state_layout=(
-            str(checkpoint.dtype).removeprefix("torch."),
-            str(conv.dtype).removeprefix("torch."),
-            tuple(checkpoint.stride()[1:]),
-            tuple(replay.stride()[1:]),
+            dtype_name(checkpoint.dtype),
+            dtype_name(conv.dtype),
+            (checkpoint.stride(1), checkpoint.stride(2), checkpoint.stride(3)),
+            (replay.stride(1), replay.stride(2), replay.stride(3)),
         ),
     )
