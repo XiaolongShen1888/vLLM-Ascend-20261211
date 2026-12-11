@@ -167,6 +167,7 @@ def minimax_qknorm_rope_cache(
     num_index_heads: int,
     eps: float,
     index_packed: torch.Tensor | None = None,
+    query_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
 
@@ -205,7 +206,8 @@ def minimax_qknorm_rope_cache(
     assert slot_mapping.ndim == index_slot_mapping.ndim == 1
     assert slot_mapping.is_contiguous() and index_slot_mapping.is_contiguous()
     num_tokens = packed.shape[0]
-    query = torch.empty((num_tokens, num_q_heads * head_dim), device=packed.device, dtype=packed.dtype)
+    query = packed.new_empty((num_tokens, num_q_heads * head_dim), dtype=query_dtype or packed.dtype)
+
     index_query = torch.empty((num_tokens, num_index_heads * head_dim), device=packed.device, dtype=index_cache.dtype)
     if num_tokens == 0:
         return query, index_query
