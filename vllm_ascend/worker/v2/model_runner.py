@@ -185,7 +185,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
-    _draft_swa_null_pages_dirty: bool = False
+    _draft_swa_null_cleanup_pending: bool = True
     _draft_swa_null_zeroer: AscendV2KVBlockZeroer | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -599,7 +599,6 @@ class NPUModelRunner(GPUModelRunner):
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
-            self.invalidate_draft_swa_null_pages()
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
@@ -836,7 +835,6 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
-        self.invalidate_draft_swa_null_pages()
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)
@@ -846,27 +844,12 @@ class NPUModelRunner(GPUModelRunner):
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
-        try:
-            with torch_cuda_wrapper(), communicator_switch():
-                if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
-                    if profile_only:
-                        raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                    return super().capture_model()
-                return super().capture_model(profile_only=profile_only)
-        finally:
-            # An internal forward may have cleared the flag before a later
-            # capture write. Failed/partial captures invalidate it as well.
-            self.invalidate_draft_swa_null_pages()
-
-    def invalidate_draft_swa_null_pages(self) -> None:
-        """Invalidate after cache replacement/remapping or scratch writes.
-
-        Callers must finish writing before the next real forward. This is not
-        a guard against a writer racing with a reader in the same forward.
-        Drop absolute-address metadata too: a new binding may use new storage.
-        """
-        self._draft_swa_null_pages_dirty = True
-        self._draft_swa_null_zeroer = None
+        with torch_cuda_wrapper(), communicator_switch():
+            if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
+                if profile_only:
+                    raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
+                return super().capture_model()
+            return super().capture_model(profile_only=profile_only)
 
     def _clear_draft_swa_null_pages(self) -> bool:
         """Restore draft null pages; return False if bindings are not ready.
@@ -876,11 +859,11 @@ class NPUModelRunner(GPUModelRunner):
         Only manager block 0 is reserved. A partially visible ordinary page can
         hold live K/V for another query and must be left intact.
         """
-        if not self._draft_swa_null_pages_dirty:
+        if not self._draft_swa_null_cleanup_pending:
             return True
         speculator = getattr(self, "speculator", None)
         if speculator is None:
-            self._draft_swa_null_pages_dirty = False
+            self._draft_swa_null_cleanup_pending = False
             return True
         attn_groups = getattr(speculator, "attn_groups", None)
         if attn_groups is None:
@@ -897,7 +880,7 @@ class NPUModelRunner(GPUModelRunner):
             )
         ]
         if not groups:
-            self._draft_swa_null_pages_dirty = False
+            self._draft_swa_null_cleanup_pending = False
             return True
 
         kernel_block_sizes = getattr(self, "kernel_block_sizes", None)
@@ -946,8 +929,8 @@ class NPUModelRunner(GPUModelRunner):
                 num_blocks=num_blocks,
             )
             self._draft_swa_null_zeroer.zero_block_ids([0])
-        # Keep dirty on missing bindings or any constructor/launch exception.
-        self._draft_swa_null_pages_dirty = False
+        # Missing bindings or a failed launch leave startup cleanup pending.
+        self._draft_swa_null_cleanup_pending = False
         return True
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
@@ -976,10 +959,9 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
-        scratch_forward = (dummy_run or is_profile) and not skip_attn_for_dummy_run
-        if scratch_forward:
-            self.invalidate_draft_swa_null_pages()
-        elif not dummy_run and not is_profile and dump_forward and self._draft_swa_null_pages_dirty:
+        # Startup capture and profiling finish before the first real forward.
+        # Each runner handles its reserved pages once when it first has tokens.
+        if self._draft_swa_null_cleanup_pending and not dummy_run and not is_profile and dump_forward:
             if not self._clear_draft_swa_null_pages():
                 raise RuntimeError("Draft sliding-window null pages cannot be cleared: KV cache bindings are not ready.")
         # Eager PrecisionDebugger is started only for real scheduler steps.
@@ -1015,8 +997,6 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
-                if scratch_forward:
-                    self.invalidate_draft_swa_null_pages()
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)

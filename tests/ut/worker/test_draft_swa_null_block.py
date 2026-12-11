@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,7 +27,6 @@ def make_runner(*groups):
     runner.kv_cache_config = SimpleNamespace(num_blocks=2)
     runner.speculator = SimpleNamespace(attn_groups=[list(groups)])
     runner.kv_caches_by_layer = {}
-    runner.invalidate_draft_swa_null_pages()
     return runner
 
 
@@ -98,7 +96,7 @@ def test_clear_draft_swa_null_block(monkeypatch, pages_per_manager_block, use_fa
     assert torch.all(scale == 1)
     for name in ("int8", "other_backend", "full_attention", "target"):
         assert all(torch.all(cache == 1) for cache in runner.kv_caches_by_layer[name])
-    assert not runner._draft_swa_null_pages_dirty
+    assert not runner._draft_swa_null_cleanup_pending
 
     factory = Mock(side_effect=AssertionError("unnecessary repeated clearing"))
     monkeypatch.setattr(runner_module, "AscendV2KVBlockZeroer", factory)
@@ -124,11 +122,11 @@ def test_clear_waits_for_all_required_metadata(monkeypatch, missing):
     monkeypatch.setattr(runner_module, "AscendV2KVBlockZeroer", factory)
 
     assert not runner._clear_draft_swa_null_pages()
-    assert runner._draft_swa_null_pages_dirty
+    assert runner._draft_swa_null_cleanup_pending
     factory.assert_not_called()
 
 
-def test_missing_layer_retry_and_rebinding(monkeypatch):
+def test_missing_layer_retry(monkeypatch):
     runner = make_runner(make_group())
     factory = Mock()
     monkeypatch.setattr(runner_module, "AscendV2KVBlockZeroer", factory)
@@ -139,14 +137,6 @@ def test_missing_layer_retry_and_rebinding(monkeypatch):
     assert runner._clear_draft_swa_null_pages()
     assert factory.call_args.kwargs["static_forward_context"]["draft"].kv_cache[0] is first[0]
     factory.return_value.zero_block_ids.assert_called_once_with([0])
-
-    second = (torch.ones(2, 4),) * 2
-    runner.kv_caches_by_layer["draft"] = second
-    runner.invalidate_draft_swa_null_pages()
-    assert runner._draft_swa_null_zeroer is None
-    assert runner._clear_draft_swa_null_pages()
-    assert factory.call_args.kwargs["static_forward_context"]["draft"].kv_cache[0] is second[0]
-    assert factory.call_count == 2
 
 
 @pytest.mark.parametrize("failure", ["construction", "launch"])
@@ -161,7 +151,7 @@ def test_zeroer_failure_does_not_mark_pages_clean(monkeypatch, failure):
     monkeypatch.setattr(runner_module, "AscendV2KVBlockZeroer", factory)
     with pytest.raises(RuntimeError, match="zeroer failed"):
         runner._clear_draft_swa_null_pages()
-    assert runner._draft_swa_null_pages_dirty
+    assert runner._draft_swa_null_cleanup_pending
 
 
 def test_no_affected_groups_need_no_metadata(monkeypatch):
@@ -170,7 +160,7 @@ def test_no_affected_groups_need_no_metadata(monkeypatch):
     factory = Mock()
     monkeypatch.setattr(runner_module, "AscendV2KVBlockZeroer", factory)
     assert runner._clear_draft_swa_null_pages()
-    assert not runner._draft_swa_null_pages_dirty
+    assert not runner._draft_swa_null_cleanup_pending
     factory.assert_not_called()
 
 
@@ -182,25 +172,4 @@ def test_real_forward_rejects_missing_bindings_before_model_execution(monkeypatc
     with pytest.raises(RuntimeError, match="KV cache bindings are not ready"):
         runner.execute_model(SimpleNamespace(total_num_scheduled_tokens=1))
     forward.assert_not_called()
-    assert runner._draft_swa_null_pages_dirty
-
-
-@pytest.mark.parametrize("fail", [False, True])
-def test_capture_invalidates_even_after_internal_clear(monkeypatch, fail):
-    runner = make_runner(make_group())
-
-    def capture(self, *, profile_only=False):
-        self._draft_swa_null_pages_dirty = False
-        if fail:
-            raise RuntimeError("partial capture")
-        return 42
-
-    monkeypatch.setattr(runner_module.GPUModelRunner, "capture_model", capture)
-    monkeypatch.setattr(runner_module, "torch_cuda_wrapper", nullcontext)
-    monkeypatch.setattr(runner_module, "communicator_switch", nullcontext)
-    if fail:
-        with pytest.raises(RuntimeError, match="partial capture"):
-            runner.capture_model()
-    else:
-        assert runner.capture_model() == 42
-    assert runner._draft_swa_null_pages_dirty
+    assert runner._draft_swa_null_cleanup_pending
