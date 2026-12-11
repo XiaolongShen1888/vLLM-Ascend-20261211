@@ -10,6 +10,8 @@ layers use the ordinary D128 cache and never call these helpers.
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
 A8C4_TOKENS_PER_PAGE = 128
 A8C4_HEAD_DIM = 128
 A8C4_QUANT_GROUP_SIZE = 16
@@ -140,7 +142,7 @@ def _store_fp4(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _compact_scatter_kernel(
     k,
     v,
@@ -149,6 +151,7 @@ def _compact_scatter_kernel(
     ks,
     vs,
     slots,
+    num_tokens,
     H: tl.constexpr,
     K0: tl.constexpr,
     K1: tl.constexpr,
@@ -160,15 +163,17 @@ def _compact_scatter_kernel(
     SBV: tl.constexpr,
     HEAD_DIM: tl.constexpr = A8C4_HEAD_DIM,
 ):
-    token = tl.program_id(0)
-    slot = tl.load(slots + token).to(tl.int64)
-    if slot >= 0:
-        h = tl.arange(0, H)
-        d = tl.arange(0, HEAD_DIM)
-        key = tl.load(k + token * K0 + h[:, None] * K1 + d[None, :]).to(tl.float32)
-        value = tl.load(v + token * V0 + h[:, None] * V1 + d[None, :]).to(tl.float32)
-        _store_fp4(key, kp, ks, slot, H, PBK, SBK)
-        _store_fp4(value, vp, vs, slot, H, PBV, SBV)
+    program = tl.program_id(0).to(tl.int64)
+    programs = tl.num_programs(0).to(tl.int64)
+    h = tl.arange(0, H)
+    d = tl.arange(0, HEAD_DIM)
+    for token in range(program, num_tokens, programs):
+        slot = tl.load(slots + token).to(tl.int64)
+        if slot >= 0:
+            key = tl.load(k + token * K0 + h[:, None] * K1 + d[None, :]).to(tl.float32)
+            value = tl.load(v + token * V0 + h[:, None] * V1 + d[None, :]).to(tl.float32)
+            _store_fp4(key, kp, ks, slot, H, PBK, SBK)
+            _store_fp4(value, vp, vs, slot, H, PBV, SBV)
 
 
 def compact_cache_scatter(key, value, caches, slots, *, views=None):
@@ -192,8 +197,11 @@ def compact_cache_scatter(key, value, caches, slots, *, views=None):
     ):
         raise ValueError("Compact A8C4 scatter requires BF16 [tokens, heads, 128] K/V and active-token slots")
     (kp, ks), (vp, vs) = views
-    if slots.numel():
-        _compact_scatter_kernel[(slots.numel(),)](
+    num_tokens = slots.numel()
+    if num_tokens:
+        init_device_properties_triton()
+        num_programs = min(num_tokens, get_vectorcore_num())
+        _compact_scatter_kernel[(num_programs,)](
             key,
             value,
             kp,
@@ -201,6 +209,7 @@ def compact_cache_scatter(key, value, caches, slots, *, views=None):
             ks,
             vs,
             slots,
+            num_tokens,
             key.shape[1],
             *key.stride()[:2],
             *value.stride()[:2],

@@ -26,7 +26,11 @@
 | `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
 | `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
-| query, index query | Output | Materialized queries only | bfloat16 / index cache dtype |
+| `a8c4_cache` | Output buffers | Optional views in the order packed K, packed V, K scales, V scales | uint8 data, bfloat16 scales |
+| `compact_a8c4` | Attribute | Write main K/V exclusively into the supplied compact views | bool |
+| `query_dtype` | Attribute | Main Q output dtype. Defaults to the packed projection dtype | optional torch dtype |
+| query | Output | Compact A8C4 layers return FP8 E4M3 in decode-only batches. Prefill, mixed batches and FP8 fallback layers return BF16 | float8_e4m3fn or bfloat16 |
+| index query | Output | Follows the index cache dtype | index cache dtype |
 
 ## Constraints
 

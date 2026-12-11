@@ -66,8 +66,9 @@
   The public fallback selection remains internal. No new environment variable,
   HF override, or additional-config switch is introduced.
 - **Specialization**: Existing shapes/strides and head counts remain kernel
-  specialization inputs; the compact flag has two values. Active token count
-  changes the scatter grid, not a constexpr. Normal model dummy execution
+  specialization inputs; the compact flag has two values. The scatter launches
+  at most one program per vector core and strides over the active tokens.
+  The token count is a runtime loop bound. Normal model dummy execution
   and graph capture compile the serving variants.
 
 ## Integration checks
