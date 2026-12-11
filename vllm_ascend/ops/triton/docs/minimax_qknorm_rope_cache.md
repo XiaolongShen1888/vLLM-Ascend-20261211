@@ -4,6 +4,10 @@
 
 - **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms, partial NeoX RoPE, and three cache writes in one Triton kernel. Only Q and index Q are returned. K, V, and index K are written directly into their paged caches.
 - **Location**: `vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py` — `_minimax_qknorm_rope_cache_kernel`, wrapper `minimax_qknorm_rope_cache`.
+- **Compact A8C4 caches**: `compact_a8c4=True` suppresses
+  the dense FP8 K/V writes. `a8c4_cache` supplies packed data and scale views
+  in the same accounted D80 physical page. Both prefill and decode then
+  consume FP4. Ordinary FP8 fallback layers keep the existing dense writes.
 - **Algorithm flow**:
   1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
   2. Cos/sin is loaded from the RoPE cache by `positions`. No external gather, slice-contiguous, or cache-scatter kernel is launched.

@@ -67,6 +67,23 @@ from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTI
 from vllm_ascend.utils import AscendDeviceType
 
 
+@pytest.mark.parametrize("enabled,physical_dim", [(False, 128), (True, 80)])
+def test_a8c4_cache_reservation_matches_layer_precision(enabled, physical_dim):
+    layer = SimpleNamespace(
+        use_a8c4_decode=enabled,
+        num_kv_heads=1,
+        head_dim=128,
+        kv_cache_dtype="fp8",
+        kv_cache_torch_dtype=torch.float8_e4m3fn,
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=128), attention_config=SimpleNamespace(indexer_decode_cp=False)
+    )
+    spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, config)
+    assert spec.head_size == spec.head_size_v == physical_dim
+    assert spec.dtype == torch.float8_e4m3fn
+
+
 @pytest.mark.parametrize(
     ("device_type", "kv_dtype", "expected_precision"),
     [
@@ -249,6 +266,8 @@ def _make_vllm_config(
                     num_kv_heads=2,
                     head_dim=128,
                     topk_blocks=16,
+                    use_a8c4=False,
+                    use_a8c4_decode=False,
                 ),
             }
         ),
@@ -1491,6 +1510,8 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     mock_get_vllm_config.return_value = SimpleNamespace(
         model_config=SimpleNamespace(),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        kv_transfer_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     mock_kv_dtype.return_value = torch.bfloat16
