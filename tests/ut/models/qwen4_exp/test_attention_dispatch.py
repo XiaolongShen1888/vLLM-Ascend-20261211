@@ -178,7 +178,8 @@ def test_phase_metadata_required_to_cover_requests(implementation):
 
 
 def load_builder(*, full_graph=False):
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
+    from vllm_ascend.models.qwen4_exp.qsa import int8_c8_prefill_kv_length
 
     source = MODEL_DIR / "qsa.py"
     builder = next(
@@ -204,7 +205,9 @@ def load_builder(*, full_graph=False):
 
     namespace: dict[str, Any] = dict(
         Any=Any,
+        QSAInt8C8Spec=QSAInt8C8Spec,
         QSAMXFP8Spec=QSAMXFP8Spec,
+        int8_c8_prefill_kv_length=int8_c8_prefill_kv_length,
         _qsa_full_graph_replay=SimpleNamespace(get=lambda: full_graph),
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
@@ -320,3 +323,27 @@ def test_idle_attention_is_scoped_and_never_captured():
         assert builder.build(0, common).qsa_idle_eager
         assert not getattr(builder.build_for_cudagraph_capture(common), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager
+
+
+def test_int8_c8_standalone_prefill_falls_back_to_request_cu_q():
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec
+
+    builder, _ = load_builder()
+    builder.vllm_config.kv_transfer_config = None
+    builder.kv_cache_spec = QSAInt8C8Spec(
+        block_size=256, num_kv_heads=1, head_size=256, head_size_v=256, dtype=torch.int8
+    )
+    boundaries = torch.tensor([0, 64, 128], dtype=torch.int32)
+    common = SimpleNamespace(
+        is_prefilling=torch.tensor([True, True]),
+        num_reqs=2,
+        num_actual_tokens=128,
+        graph_pad_size=-1,
+        block_table_tensor=torch.zeros(2, 4, dtype=torch.int32),
+        query_start_loc_cpu=boundaries,
+        query_start_loc=boundaries,
+        seq_lens_cpu_upper_bound=torch.tensor([64, 64], dtype=torch.int32),
+    )
+    meta = builder.build(0, common)
+    assert getattr(meta, "c8_prefill_kv_length", None) is None
+    assert torch.equal(meta.qsa_request_cu_q, boundaries.to(torch.int64))
