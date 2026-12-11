@@ -1372,6 +1372,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+    from vllm_ascend.hisparse import binding as ascend_binding
 
     block_size = attention_utils.SFA_QSFA_TILE_SIZE
     row_bytes = attention_utils.get_sfa_qsfa_packed_head_dim(512, 64, block_size)
@@ -1422,6 +1423,8 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
         resized = replace(state, block_size=64)
         return {**entries, "state": resized if vllm_version_is("0.34.0") else replace(entries["state"], spec=resized)}
 
+    align = MagicMock(wraps=ascend_binding.align_hisparse_indexer_specs)
+    monkeypatch.setattr(ascend_binding, "align_hisparse_indexer_specs", align)
     resolved = MagicMock(side_effect=resolve)
     monkeypatch.setattr(upstream_binding, "resolve_hisparse_specs", resolved)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
@@ -1445,12 +1448,16 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     assert specs["indexer"].block_size == block_size
     if hisparse_enabled:
         resolved.assert_called_once()
+        align.assert_called_once()
+        assert align.call_args.args[0]["state"].page_size_padded == state.page_size_padded
         assert specs["main"].state_content_bytes == row_bytes
         assert specs["main"].get_block_stride_alignment() == block_size * row_bytes
         assert specs["unpacked"].block_stride_alignment == MultipleOf(16)
         assert specs["state"].block_size == 64
         expected_padding = None if has_state_padding else state.page_size_padded
         assert specs["state"].page_size_padded == expected_padding
+        if configs:
+            assert configs["state"].spec is specs["state"]
     else:
         resolved.assert_not_called()
         assert specs["main"].block_stride_alignment == MultipleOf(16)

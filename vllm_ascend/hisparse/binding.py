@@ -10,12 +10,11 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
-from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, has_hybrid_sfa_hisparse_specs
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -163,50 +162,17 @@ def resolve_ascend_hisparse_specs(
     configs: dict[str, Any] | None = None,
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
-    from vllm.v1.hisparse.binding import resolve_hisparse_specs
-
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
+    layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
-    hybrid_sfa = has_hybrid_sfa_hisparse_specs(kv_cache_spec.values())
-    if hybrid_sfa and c8_sources:
-        from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-
-        kv_cache_spec = kv_cache_spec.copy()
-        for name, spec in c8_sources.items():
-            impl = getattr(attn_layers[name], "impl", None)
-            if not getattr(impl, "enable_sparse_sfa_c8", False):
-                continue
-            if impl.sfa_qsfa_packed_kv_head_dim != C8_ROW_BYTES:
-                raise ValueError(f"Ascend HiSparse C8 layer {name} requires {C8_ROW_BYTES} bytes per row.")
-            # Core derives the hot layout from this source. Shared C8 slabs
-            # must advance by whole QSFA pages even when the kernel accepts fewer rows.
-            kv_cache_spec[name] = replace(
-                spec,
-                state_content_bytes=C8_ROW_BYTES,
-                block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), SFA_QSFA_TILE_SIZE * C8_ROW_BYTES),
-                page_size_padded=None,
-            )
-    resolved_configs = configs or {}
-    if vllm_version_is("0.34.0"):
-        resolved_specs = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
-    else:
-        resolved_configs = resolve_hisparse_specs(
-            vllm_config,
-            {name: replace(resolved_configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
-            attn_layers,
-        )
-        resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
-
+    resolved_specs, resolved_configs = layout.resolve_specs(
+        vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
+    )
     aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
-    if hybrid_sfa and (state_padding := getattr(vllm_config.cache_config, "mamba_page_size_padded", None)) is not None:
-        # Core can rebuild the state specs when it fits checkpoint blocks.
-        # Remove paired-layout padding only after that final size is known.
-        for name, spec in aligned_specs.items():
-            if isinstance(spec, MambaSpec) and spec.page_size_padded == state_padding:
-                aligned_specs[name] = replace(spec, page_size_padded=None)
-    resolved_configs = {name: replace(config, spec=aligned_specs[name]) for name, config in resolved_configs.items()}
-    return aligned_specs, resolved_configs
+    final_specs = layout.finalize_specs(vllm_config, aligned_specs)
+    resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
+    return final_specs, resolved_configs
 
 
 def get_hisparse_indexer_specs(

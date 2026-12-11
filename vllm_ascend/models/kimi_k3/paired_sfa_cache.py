@@ -31,14 +31,6 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
-def uses_paired_sfa_cache(vllm_config: VllmConfig) -> bool:
-    attention_config = getattr(vllm_config, "attention_config", None)
-    return (
-        getattr(attention_config, "hisparse_config", None) is None
-        and vllm_config.model_config.hf_config.model_type == "kimi_k31"
-    )
-
-
 def _draft_layer_specs(groups):
     """Return local draft specs; empty PP-local groups allocate no tensors."""
     result = {}

@@ -407,12 +407,45 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
         ]
 
 
+def test_hybrid_hisparse_considers_stride_from_later_unequal_units():
+    layout = KVCacheLayout.BLHNC
+    runtime = make_hisparse_runtime(layout=layout)
+    runtime.model_config.max_model_len = 1024
+    sparse = sparse_attention_specs()
+    specs = {"state": MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))}
+    for i, unit_width in enumerate((2, 6, 6, 3)):
+        specs[f"indexer.{i}"] = sparse["indexer"]
+        for j in range(unit_width):
+            specs[f"main.{i}.{j}"] = replace(sparse["main"], is_index_group_leader=j == 0)
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs(specs))
+    # The 6+3 suffix sets the winning stride. A scan of only the prefixes
+    # would skip it and miss the best two-group layout.
+    assert _get_kv_cache_bytes_per_block(groups[1:], layout) == 9 * sparse["main"].page_size_bytes
+    assert [len(group.layer_names) for group in groups[2:-1]] == [8, 9, 8, 9]
+
+
 @pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
 def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type):
     runtime = make_hisparse_runtime(model_type)
     specs = sparse_attention_specs()
     expected = DefaultKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
     assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs)) == expected
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="v0.34 tries model-specific grouping before Core")
+def test_release_hisparse_keeps_step5_summary_with_parent(monkeypatch):
+    runtime = make_hisparse_runtime()
+    spec = generic_specs()["layer.a"]
+    summary = "layer.a.sparse_summary_cache"
+    upstream = Mock(return_value=[KVCacheGroupSpec(["layer.a"], spec)])
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
+
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, {"layer.a": spec, summary: spec})
+
+    upstream.assert_called_once_with(runtime, {"layer.a": spec})
+    assert [group.layer_names for group in groups] == [["layer.a", summary]]
 
 
 @pytest.mark.parametrize(
@@ -444,9 +477,13 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
     assert _max_memory_usage_bytes_from_groups(builder, runtime, groups) > 0
 
     num_blocks = 64
-    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks)
+    # Core puts Host first even if the caller supplies the device groups first.
+    host_group = next(group for group in groups if group.host_resident)
+    config = builder.get_kv_cache_config_from_groups(runtime, [*device_groups, host_group], num_blocks)
     assert config.num_blocks == num_blocks
     assert config.hisparse_host_num_blocks > 0
+    assert config.kv_cache_groups == [host_group, *device_groups]
+    assert config.kv_transfer_config is runtime.kv_transfer_config
     assert {layer for tensor in config.kv_cache_tensors if tensor.host_resident for layer in tensor.layers} == {"main"}
     device_layers = {layer for tensor in config.kv_cache_tensors if not tensor.host_resident for layer in tensor.layers}
     assert "indexer" in device_layers
@@ -459,6 +496,37 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
         for tensor in config.kv_cache_tensors
         if not tensor.host_resident
     )
+
+
+@pytest.mark.parametrize(("model_type", "shared"), [("kimi_k31", True), ("qwen4_exp", False)])
+def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared):
+    from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
+
+    runtime = make_hisparse_runtime(model_type)
+    runtime.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                },
+            ]
+        },
+    )
+    groups = [KVCacheGroupSpec(["source"], generic_specs()["layer.a"], host_resident=True)]
+    expected = KVCacheConfig(num_blocks=16, kv_cache_groups=groups, kv_cache_tensors=[])
+
+    def place_in_core(self, config, groups, num_blocks):
+        assert share_host_pool_for_planning.get() is shared
+        return expected
+
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", place_in_core)
+    assert AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, 16) is expected
+    assert not share_host_pool_for_planning.get()
 
 
 @pytest.mark.parametrize("draft_sharded", [True, False])
