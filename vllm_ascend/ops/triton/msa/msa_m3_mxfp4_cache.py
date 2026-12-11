@@ -2,6 +2,7 @@
 """Insert packed MXFP4 index keys and E8M0 scales into managed paged caches."""
 
 import torch
+import torch_npu
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
@@ -63,6 +64,12 @@ def scatter_mxfp4_cache(
         raise ValueError("Packed index-key width differs from the managed cache")
     if scales.shape[1] != key_bytes.shape[-1] // 16:
         raise ValueError("MXFP4 index keys require one E8M0 scale per 32 logical elements")
+    # Past the A5 crossover, two native scatters beat the per-token Triton loop.
+    if tokens >= 1280:
+        slots = slot_mapping.view(-1, 1)
+        torch_npu.npu_scatter_nd_update_(key_bytes.view(-1, packed.shape[1]), slots, packed)
+        torch_npu.npu_scatter_nd_update_(scale_bytes.view(-1, scale_width), slots, scales)
+        return
     init_device_properties_triton()
     num_programs = min(tokens, get_vectorcore_num())
     _scatter_mxfp4_cache_kernel[(num_programs,)](
