@@ -11,7 +11,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 # Bound the paired-sort live set to the Kimi Top-K shape.
 MAX_FUSED_TOPK = 2048
 # The native M3 local TopK has 16 entries. Other small shapes keep their route.
-SMALL_FUSED_TOPK = 16
+BLOCK_FUSED_TOPK = tl.constexpr(16)
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
@@ -367,7 +367,7 @@ def _merge_candidates(
             end_rank = WORLD
         best_ids = tl.full((BLOCK,), float("inf"), tl.float32)
         best_scores = tl.full((BLOCK,), -float("inf"), tl.float32)
-        if BLOCK > K:
+        if K == BLOCK_FUSED_TOPK:
             # Small candidate sets fit in one row: sort all ranks together.
             # Clamp masked peer addresses as well as their load masks.
             owner = tl.minimum(first_rank + col // LOCAL_K, end_rank - 1)
@@ -621,7 +621,7 @@ def merge_packed_candidates(
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if rows == 0:
         return output
-    small_topk = topk == local_k == SMALL_FUSED_TOPK and world_size * local_k <= MAX_FUSED_TOPK
+    small_topk = topk == local_k == BLOCK_FUSED_TOPK and world_size * local_k <= MAX_FUSED_TOPK
     if topk == MAX_FUSED_TOPK or small_topk:
         init_device_properties_triton()
         cores = get_vectorcore_num()

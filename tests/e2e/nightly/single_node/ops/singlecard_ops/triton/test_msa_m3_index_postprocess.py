@@ -112,7 +112,8 @@ def native_tp_group():
 
 @pytest.mark.parametrize("pages_per_block", [1, 2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
-def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group, dtype):
+@pytest.mark.parametrize("local_blocks", [1, 0])
+def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group, dtype, local_blocks):
     """Check CANN/HCCL against a dense oracle, including ties and live graphs."""
     world, rank = native_tp_group
     page, heads, topk, requests = 128, 4, 16, 6
@@ -129,6 +130,8 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
 
     def make_state(query_len):
         seqs = torch.tensor([0, 128, 129, 3 * page - 3, 3 * page + 5, 68 * page + 5], dtype=torch.int32)
+        if not local_blocks:
+            seqs[-1] = topk * page + 4
         ids = torch.arange(1, requests * manager_width + 1, dtype=torch.int32).view(requests, -1).flip(-1)
         ids[0], ids[4, 0] = -1, ids[3, 0]  # Empty row and a shared prefix.
         builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
@@ -154,21 +157,32 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
         cache = torch.empty(((requests * manager_width + 1) * pages_per_block, page, page), dtype=dtype, device="npu")
         scales = torch.empty((*cache.shape[:2], 1), dtype=torch.float32, device="npu") if dtype == torch.int8 else None
         starts = torch.arange(requests + 1, dtype=torch.int32, device="npu") * query_len
+        start_loc = torch.zeros(requests, dtype=torch.int32, device="npu")
         signs = torch.tensor([1, -1, 2, -2], dtype=query.dtype)
 
         def update(step):
             current, blocks = seqs.clone(), ids.flip(-1) if step else ids
-            current[-1] -= step * world * page
+            current[-1] -= step * world * page if local_blocks else step % 2
             manager.copy_(blocks)
             seq.copy_(current)
-            query[:, :, 0].copy_((signs if step == 0 else -signs).npu())
+            coefficients = (signs if step == 0 else -signs) if local_blocks else torch.ones_like(signs)
+            query[:, :, 0].copy_(coefficients.npu())
             data = torch.full(cache.shape, 1000, dtype=query.dtype)
             for request, length in enumerate(current.tolist()):
                 columns = torch.arange(width)
-                columns = columns[columns * world + rank < max(length - 1, 0) // page]
+                pages = max(length - 1, 0) // page if local_blocks else (length + page - 1) // page
+                columns = columns[columns * world + rank < pages]
                 physical = blocks[request, columns // pages_per_block] * pages_per_block + columns % pages_per_block
                 data[physical] = 0
-                data[physical, :, 0] = columns[:, None].to(data.dtype)
+                logical = columns * world + rank
+                data[physical, :, 0] = (columns if local_blocks else logical)[:, None].to(data.dtype)
+                if not local_blocks:
+                    data[physical[logical == 0], :, 0] = 0.5
+                    if request == requests - 1:
+                        # The fourth tail token may displace page zero only after this query can see it.
+                        tail = physical[logical == topk]
+                        data[tail] = 0
+                        data[tail, 3, 0] = 100
             if scales is None:
                 cache.copy_(data)
             else:
@@ -177,29 +191,43 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
                 scales.copy_(scale.unsqueeze(-1))
             ends = current.repeat_interleave(query_len)
             visible = ((ends - query_len + torch.arange(len(ends)) % query_len + page) // page).clamp_min(0)
-            history = torch.minimum((ends - 1).clamp_min(0) // page, (visible - 1).clamp_min(0))
+            history = (
+                torch.minimum((ends - 1).clamp_min(0) // page, (visible - 1).clamp_min(0)) if local_blocks else visible
+            )
             limits.copy_(((history + world - 1 - rank).clamp_min(0) // world).int().npu())
             # Local columns are unique; equal scores occur only across owners.
             pages = torch.arange(72).expand(heads, len(ends), -1)
-            scores = (pages // world) * (signs if step == 0 else -signs)[:, None, None]
+            scores = (pages // world) * coefficients[:, None, None] if local_blocks else pages.float()
+            if not local_blocks:
+                scores[..., 0] = 0.5
+                last_ends = current[-1] - query_len + torch.arange(1, query_len + 1)
+                scores[:, -query_len:, topk] = torch.where(last_ends > topk * page + 3, 100.0, 0.0)
             candidates = torch.where(pages < history[None, :, None], pages, -1)
             ordinary = merge_topk_candidates(candidates, scores, topk)
-            forced = torch.where(visible > 0, visible - 1, -1)[None, :, None].expand(heads, -1, -1)
-            selected = torch.cat((forced, ordinary[..., : topk - 1]), -1)
-            boundary = ordinary[0, -1, -1]
-            assert boundary // world == ordinary[0, -1, -2] // world
-            assert boundary % world != ordinary[0, -1, -2] % world
-            assert boundary not in selected[0, -1] and forced[0, -1, 0] in selected[0, -1]
-            assert selected[0, -1].unique().numel() == topk
+            selected = ordinary
+            if local_blocks:
+                forced = torch.where(visible > 0, visible - 1, -1)[None, :, None].expand(heads, -1, -1)
+                selected = torch.cat((forced, ordinary[..., : topk - 1]), -1)
+                boundary = ordinary[0, -1, -1]
+                assert boundary // world == ordinary[0, -1, -2] // world
+                assert boundary % world != ordinary[0, -1, -2] % world
+                assert boundary not in selected[0, -1] and forced[0, -1, 0] in selected[0, -1]
+                assert selected[0, -1].unique().numel() == topk
             sentinel = torch.iinfo(torch.int32).max
             expected = torch.where(selected >= 0, selected, sentinel).sort(-1).values
             expected = torch.where(expected == sentinel, -1, expected).int()
+            if not local_blocks:
+                tail_ids = torch.arange(topk).expand(query_len, -1) + (last_ends > topk * page + 3)[:, None]
+                torch.testing.assert_close(expected[0, -query_len:], tail_ids.int(), rtol=0, atol=0)
             return expected[rank * heads // world : (rank + 1) * heads // world]
 
         def run():
             table = builder._expand_index_block_table(manager)
-            torch.sub(seq, 1, out=local_lens)
-            local_lens.clamp_min_(0).div_(page, rounding_mode="floor").mul_(page)
+            if local_blocks:
+                torch.sub(seq, 1, out=local_lens)
+                local_lens.clamp_min_(0).div_(page, rounding_mode="floor").mul_(page)
+            else:
+                local_lens.copy_(seq)
             build_local_key_lengths(local_lens, local_lens, world, rank, page)
             return msa_m3_npu.minimax_m3_index_decode_sharded(
                 query,
@@ -211,8 +239,9 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
                 query_len,
                 topk=topk,
                 init_blocks=0,
-                local_blocks=1,
+                local_blocks=local_blocks,
                 local_page_limits=limits,
+                local_start_loc=start_loc,
             )
 
         expected = update(0)
@@ -231,6 +260,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             local_lens,
             limits,
             starts,
+            start_loc,
             query,
             cache,
             *([scales] if scales is not None else []),

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 from torch import nn
@@ -50,6 +50,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _MSA_INDEX_BLOCK_SIZE,
+    _can_use_index_score_topk_fusion,
     _decode_gbsa_metadata_key,
     minimax_m3_index_decode_sharded,
     minimax_m3_sparse_attn,
@@ -607,11 +608,14 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
                 decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
             if sharded and active_decodes > 0:
-                # FullAttentionManager owns a valid logical prefix. Native TopK
-                # reads it directly; the final page is restored as a recent page.
+                # A forced recent page need not participate in scoring; without
+                # forcing, retain its visible tokens for native local TopK.
                 local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
-                torch.sub(decode_seq_lens, 1, out=local_seq_lens)
-                local_seq_lens.clamp_min_(0).div_(self.block_size, rounding_mode="floor").mul_(self.block_size)
+                if self.local_blocks:
+                    torch.sub(decode_seq_lens, 1, out=local_seq_lens)
+                    local_seq_lens.clamp_min_(0).div_(self.block_size, rounding_mode="floor").mul_(self.block_size)
+                else:
+                    local_seq_lens.copy_(decode_seq_lens)
                 # The elementwise conversion consumes the global lengths before
                 # overwriting them; only local lengths are live after this call.
                 build_local_key_lengths(
@@ -697,6 +701,10 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         self.local_blocks = local_blocks
         self.num_index_heads = num_index_heads
         self.index_head_dim = index_head_dim
+        if get_indexer_cp_size(get_current_vllm_config()) > 1 and not _can_use_index_score_topk_fusion(
+            topk_blocks, use_v2=kv_cache_torch_dtype == torch.int8
+        ):
+            raise ValueError("Indexer CP requires CANN MsaIndexScore return_choice=2 support and aligned TopK")
         self.index_cache = AscendMiniMaxM3IndexerCache(
             head_dim=index_head_dim,
             prefix=f"{prefix}.index_cache",
@@ -746,7 +754,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     init_blocks=self.init_blocks,
                     local_blocks=self.local_blocks,
                     local_page_limits=d.local_page_limits,
-                    local_start_loc=d.start_loc,
+                    local_start_loc=cast(torch.Tensor, d.start_loc),
                 )
             elif _USE_ASCENDC_INDEX_SCORE_DECODE:
                 decode_topk, decode_select_num_idx = minimax_m3_index_decode_ascendc(

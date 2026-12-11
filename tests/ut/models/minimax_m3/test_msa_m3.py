@@ -947,23 +947,35 @@ def test_remap_index_slots_launch_and_output_buffer(num_slots):
         kernel.__getitem__.assert_not_called()
 
 
-@pytest.mark.parametrize("tp,n,cann", [(4, 1, False), (4, 1, True), (4, 2, True)])
+@pytest.mark.parametrize("tp,n,cann", [(2, 1, True), (4, 1, False), (4, 1, True), (4, 2, True)])
 @pytest.mark.parametrize(
-    "seq_lens,query_lens,split",
+    "seq_lens,query_lens,split,local_blocks",
     [
-        ([131, 259], [8, 8], (2, 0, 16, 0)),
-        ([131, 259, 513], [8, 8, 257], (2, 1, 16, 257)),
-        ([513], [257], (0, 1, 0, 257)),
-        ([131, 0], [8, 8], (2, 0, 8, 0)),
-        ([0], [8], (1, 0, 0, 0)),
-        ([0, 513], [0, 257], (1, 1, 0, 257)),
+        ([131, 259], [8, 8], (2, 0, 16, 0), 1),
+        ([131, 259, 513], [8, 8, 257], (2, 1, 16, 257), 1),
+        ([513], [257], (0, 1, 0, 257), 1),
+        ([131, 0], [8, 8], (2, 0, 8, 0), 1),
+        ([0], [8], (1, 0, 0, 0), 1),
+        ([0, 513], [0, 257], (1, 1, 0, 257), 1),
+        ([128, 129], [1, 1], (2, 0, 2, 0), 0),
+        ([2052, 0], [8, 8], (2, 0, 8, 0), 0),
     ],
-    ids=["decode", "mixed", "prefill", "padded_decode", "zero_decode", "zero_decode_prefill"],
+    ids=[
+        "decode",
+        "mixed",
+        "prefill",
+        "padded_decode",
+        "zero_decode",
+        "zero_decode_prefill",
+        "unforced_tail",
+        "unforced_spec",
+    ],
 )
 def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
-    monkeypatch, tp, n, cann, seq_lens, query_lens, split
+    monkeypatch, tp, n, cann, seq_lens, query_lens, split, local_blocks
 ):
     config, device, rank = _make_vllm_config(), torch.device("cpu"), tp - 1
+    config.compilation_config.static_forward_context["layer0.attn.index_cache"].local_blocks = local_blocks
     config.scheduler_config.max_num_seqs = 4
     for name, value in (
         ("get_indexer_cp_size", lambda _: tp),
@@ -1006,13 +1018,16 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
     common.num_actual_tokens = split[2] + split[3]
     common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
-    active, addresses = split[2] // 8, None
+    query_len = max(query_lens[0], 1)
+    active, addresses = split[2] // query_len, None
     input_lengths = common.seq_lens.clone()
     for step in range(2):
         lengths.reset_mock()
         remap.reset_mock()
         common.block_table_tensor.add_(step)
-        global_lengths = (common.seq_lens[:active] - 1).clamp_min(0) // 128 * 128
+        global_lengths = common.seq_lens[:active]
+        if local_blocks:
+            global_lengths = (global_lengths - 1).clamp_min(0) // 128 * 128
         metadata = (
             group.build_metadata_for_cudagraph_capture(common)
             if step and not split[1]
@@ -1030,9 +1045,9 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
             torch.testing.assert_close(decode.local_seq_lens, local_visible_lengths(global_lengths, tp, rank, 128))
             assert lengths.call_args.args[0].data_ptr() == builder.local_seq_lens_buffer.data_ptr()
             visible = (
-                (common.seq_lens[:active, None] - 8 + torch.arange(8, dtype=torch.int32) + 128) // 128
+                (common.seq_lens[:active, None] - query_len + torch.arange(query_len, dtype=torch.int32) + 128) // 128
             ).clamp_min(0)
-            expected_limits = local_visible_lengths((visible - 1).clamp_min(0), tp, rank, 1).flatten()
+            expected_limits = local_visible_lengths((visible - local_blocks).clamp_min(0), tp, rank, 1).flatten()
             torch.testing.assert_close(decode.local_page_limits, expected_limits, rtol=0, atol=0)
             assert (builder.local_page_limit_buffer[expected_limits.numel() :] == 0).all()
             assert n != 1 or decode.block_table.data_ptr() == common.block_table_tensor.data_ptr()
@@ -2182,6 +2197,48 @@ def test_topk_fusion_requires_the_new_operator(
     msa_m3_npu_module._index_score_has_return_choice.cache_clear()
 
 
+@pytest.mark.parametrize(
+    "tp,dtype,topk,v1,v2,valid",
+    [
+        (4, torch.bfloat16, 16, True, False, True),
+        (2, torch.int8, 16, False, True, True),
+        (2, torch.bfloat16, 16, False, True, False),
+        (4, torch.int8, 16, True, False, False),
+        (4, torch.bfloat16, 12, True, True, False),
+        (4, torch.int8, 12, True, True, False),
+        (1, torch.int8, 12, False, False, True),
+    ],
+)
+def test_sharded_indexer_checks_native_topk_at_initialization(monkeypatch, tp, dtype, topk, v1, v2, valid):
+    config = _make_vllm_config()
+    config.attention_config.indexer_decode_cp = tp > 1
+    config.parallel_config.tensor_parallel_size = tp
+    ops = SimpleNamespace(
+        msa_index_score=_index_score_wrapper(with_return_choice=v1),
+        msa_index_score_v2=_index_score_wrapper(with_return_choice=v2),
+    )
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
+    msa_m3_npu_module._index_score_has_return_choice.cache_clear()
+    kwargs = dict(
+        num_kv_heads=1,
+        scale=1.0,
+        topk_blocks=topk,
+        sparse_block_size=128,
+        num_index_heads=4,
+        index_head_dim=128,
+        prefix="ut",
+        kv_cache_torch_dtype=dtype,
+    )
+    if valid:
+        AscendMiniMaxM3IndexerImpl(**kwargs)
+    else:
+        with pytest.raises(ValueError, match="Indexer CP requires"):
+            AscendMiniMaxM3IndexerImpl(**kwargs)
+        assert "ut.index_cache" not in config.compilation_config.static_forward_context
+    msa_m3_npu_module._index_score_has_return_choice.cache_clear()
+
+
 def test_topk_fusion_is_off_when_the_operator_is_unimportable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2228,15 +2285,17 @@ def test_index_score_uses_operator_sparse_count(fused_index_ops: MagicMock) -> N
     assert counts is sparse_count
 
 
-@pytest.mark.parametrize("int8", [False, True])
-def test_index_score_requests_local_values(fused_index_ops: MagicMock, monkeypatch, int8) -> None:
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
+def test_index_score_requests_local_values(fused_index_ops: MagicMock, monkeypatch, dtype) -> None:
     indices = torch.zeros(2, 2, 16, dtype=torch.int32)
     values = torch.randn(indices.shape)
     counts = torch.full((2, 2), 16, dtype=torch.int32)
     fused_index_ops.return_value = (indices, values, counts)
     operands, score_op = _index_score_call_operands(), fused_index_ops
-    if int8:
-        key = operands["index_kv_cache"].to(torch.int8)
+    operands["idx_q"] = operands["idx_q"].to(torch.bfloat16)
+    key = operands["index_kv_cache"].to(dtype)
+    operands["index_kv_cache"] = key
+    if dtype == torch.int8:
         scales = torch.arange(key.shape[0] * 128, dtype=torch.float32).view(-1, 128, 1) + 1
         operands["index_kv_cache"] = (key, scales)
         quantized, query_scale = operands["idx_q"].to(torch.int8), torch.ones(2, 2)
@@ -2248,23 +2307,24 @@ def test_index_score_requests_local_values(fused_index_ops: MagicMock, monkeypat
     kwargs = score_op.call_args.kwargs
     assert kwargs["return_choice"] == 2 and kwargs["topk"] == 16
     assert kwargs["init_blocks"] == kwargs["local_blocks"] == 0
-    if int8:
+    if dtype == torch.int8:
         fused_index_ops.assert_not_called()
         assert score_op.call_args.args[0] is quantized and kwargs["query_scale"] is query_scale
         torch.testing.assert_close(kwargs["key_scale"], scales.transpose(1, 2), rtol=0, atol=0)
+    else:
+        assert score_op.call_args.args[0].dtype == dtype
+        assert "query_scale" not in kwargs and "key_scale" not in kwargs
 
 
-@pytest.mark.parametrize("mode", ["missing_scores", "type_error", "runtime_error"])
-def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, mode):
-    error = {"type_error": TypeError, "runtime_error": RuntimeError}.get(mode)
-    failure = error("operator failure") if error else None
+@pytest.mark.parametrize("error", [TypeError, RuntimeError])
+def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, error):
+    failure = error("operator failure")
     fused_index_ops.side_effect = failure
-    fused_index_ops.return_value = (torch.zeros(4, 8, 16, dtype=torch.int32), None, None)
     gather = MagicMock()
     monkeypatch.setattr(
         msa_m3_npu_module, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=3, all_gather=gather)
     )
-    with pytest.raises(error or ValueError, match="operator failure" if error else "return_choice=2") as caught:
+    with pytest.raises(error, match="operator failure") as caught:
         msa_m3_npu_module.minimax_m3_index_decode_sharded(
             torch.empty(8, 4, 128),
             torch.empty(24, 128, 128),
@@ -2277,8 +2337,9 @@ def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, m
             init_blocks=0,
             local_blocks=1,
             local_page_limits=torch.full((8,), 5, dtype=torch.int32),
+            local_start_loc=torch.zeros(1, dtype=torch.int32),
         )
-    assert not error or caught.value is failure
+    assert caught.value is failure
     gather.assert_not_called()
     assert fused_index_ops.call_args.kwargs["return_choice"] == 2
 

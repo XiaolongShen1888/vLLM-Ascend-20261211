@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from inspect import signature
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch_npu
@@ -14,7 +14,11 @@ from vllm.distributed import get_tp_group
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted
-from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
+from vllm_ascend.ops.triton.sharded_indexer import (
+    build_local_key_lengths,
+    merge_packed_candidates,
+    pack_local_candidates,
+)
 
 _MSA_INDEX_BLOCK_SIZE = 128
 _GBSA_MASK_MODE_CAUSAL = 1
@@ -465,6 +469,7 @@ def _minimax_m3_index_score_topk(
         return_values
         and (index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache).dtype == torch.int8
     ):
+        # A8C8 uses per-token FP32 scales; other cache formats keep their native path.
         from cann_ops_transformer.ops import msa_index_score_v2
 
         query, query_scale = _quantize_index_int8(idx_q)
@@ -479,10 +484,11 @@ def _minimax_m3_index_score_topk(
             actual_seq_qlen=cu_seqlens_q,
             actual_seq_klen=seq_lens,
             layout_key="BBND",
+            # CANN mode 3 requires a causal mask; mode 0 is dense.
             sparse_mode=3 if causal_mask is not None else 0,
             init_blocks=init_blocks,
             local_blocks=local_blocks,
-            return_choice=2,
+            return_choice=2,  # Local page IDs, FP32 scores and valid counts.
             topk=topk,
         )
         return columns, values
@@ -528,7 +534,7 @@ def _split_fused_index_score_output(
 
 
 @lru_cache
-def _index_score_has_return_choice() -> bool:
+def _index_score_has_return_choice(*, use_v2: bool = False) -> bool:
     """Whether the installed CANN package exposes the fused TopK output.
 
     ``return_choice`` was added with the TopK fusion, so its presence is what
@@ -537,14 +543,17 @@ def _index_score_has_return_choice() -> bool:
     with ``TypeError`` instead of reaching the kernel.
     """
     try:
-        from cann_ops_transformer.ops import msa_index_score
+        if use_v2:
+            from cann_ops_transformer.ops import msa_index_score_v2 as index_score
+        else:
+            from cann_ops_transformer.ops import msa_index_score as index_score
 
-        return "return_choice" in signature(msa_index_score).parameters
+        return "return_choice" in signature(index_score).parameters
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> no fusion
         return False
 
 
-def _can_use_index_score_topk_fusion(topk: int) -> bool:
+def _can_use_index_score_topk_fusion(topk: int, *, use_v2: bool = False) -> bool:
     """Whether the fused TopK can serve this ``topk`` on this device.
 
     ``topk`` must be aligned to the kernel's bulk write-back. The kernel collapses
@@ -556,7 +565,7 @@ def _can_use_index_score_topk_fusion(topk: int) -> bool:
     """
     if not 0 < topk <= _INDEX_SCORE_TOPK_MAX or topk % _INDEX_SCORE_TOPK_WRITE_ALIGNMENT != 0:
         return False
-    return _index_score_has_return_choice()
+    return _index_score_has_return_choice(use_v2=True) if use_v2 else _index_score_has_return_choice()
 
 
 @torch.no_grad()
@@ -641,17 +650,24 @@ def minimax_m3_index_decode_sharded(
     init_blocks: int,
     local_blocks: int,
     local_page_limits: torch.Tensor,
-    local_start_loc: torch.Tensor | None = None,
+    local_start_loc: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exchange native local TopK, then restore MSA pages on the head owner."""
+    """Exchange local TopK using the builder's zero start buffer, then restore MSA pages."""
     group = get_tp_group()
-    if local_start_loc is None:
-        local_start_loc = torch.zeros_like(local_seq_lens)
+    if local_blocks == 0 and decode_query_len > 1:
+        # Sharding changes causal offsets. Score each query against its own
+        # visible prefix so a partial tail cannot expose later queries' keys.
+        offsets = torch.arange(1, decode_query_len + 1, dtype=seq_lens.dtype, device=seq_lens.device)
+        local_seq_lens = (seq_lens[:, None] - decode_query_len + offsets).clamp_min_(0).flatten()
+        build_local_key_lengths(
+            local_seq_lens, local_seq_lens, group.world_size, group.rank_in_group, _MSA_INDEX_BLOCK_SIZE
+        )
+        local_table = local_table.repeat_interleave(decode_query_len, dim=0)
+        local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
+        cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
     columns, values = _minimax_m3_index_score_topk(
         idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
     )
-    if values is None:
-        raise ValueError("Indexer CP requires MsaIndexScore return_choice=2 local indices and FP32 scores")
 
     heads, tokens, _ = columns.shape
     local_ids = torch.where(columns < local_page_limits[None, :, None], columns, -1)
@@ -659,7 +675,7 @@ def minimax_m3_index_decode_sharded(
         local_ids.masked_fill_(local_ids * group.world_size + group.rank_in_group < init_blocks, -1)
     packed = pack_local_candidates(
         local_ids.reshape(heads * tokens, 1, topk),
-        values.reshape(heads * tokens, 1, topk),
+        cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
         group.world_size,
         group.rank_in_group,
         1,
