@@ -111,7 +111,8 @@ def native_tp_group():
 
 
 @pytest.mark.parametrize("pages_per_block", [1, 2])
-def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
+def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group, dtype):
     """Check CANN/HCCL against a dense oracle, including ties and live graphs."""
     world, rank = native_tp_group
     page, heads, topk, requests = 128, 4, 16, 6
@@ -150,9 +151,8 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
         local_lens = torch.empty(requests, dtype=torch.int32, device="npu")
         limits = torch.empty(requests * query_len, dtype=torch.int32, device="npu")
         query = torch.zeros((requests * query_len, heads, page), dtype=torch.bfloat16, device="npu")
-        cache = torch.empty(
-            ((requests * manager_width + 1) * pages_per_block, page, page), dtype=query.dtype, device="npu"
-        )
+        cache = torch.empty(((requests * manager_width + 1) * pages_per_block, page, page), dtype=dtype, device="npu")
+        scales = torch.empty((*cache.shape[:2], 1), dtype=torch.float32, device="npu") if dtype == torch.int8 else None
         starts = torch.arange(requests + 1, dtype=torch.int32, device="npu") * query_len
         signs = torch.tensor([1, -1, 2, -2], dtype=query.dtype)
 
@@ -169,7 +169,12 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
                 physical = blocks[request, columns // pages_per_block] * pages_per_block + columns % pages_per_block
                 data[physical] = 0
                 data[physical, :, 0] = columns[:, None].to(data.dtype)
-            cache.copy_(data)
+            if scales is None:
+                cache.copy_(data)
+            else:
+                quantized, scale = msa_m3_npu._quantize_index_int8(data.npu())
+                cache.copy_(quantized)
+                scales.copy_(scale.unsqueeze(-1))
             ends = current.repeat_interleave(query_len)
             visible = ((ends - query_len + torch.arange(len(ends)) % query_len + page) // page).clamp_min(0)
             history = torch.minimum((ends - 1).clamp_min(0) // page, (visible - 1).clamp_min(0))
@@ -198,7 +203,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             build_local_key_lengths(local_lens, local_lens, world, rank, page)
             return msa_m3_npu.minimax_m3_index_decode_sharded(
                 query,
-                cache,
+                (cache, scales) if scales is not None else cache,
                 table,
                 local_lens,
                 starts,
@@ -228,6 +233,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             starts,
             query,
             cache,
+            *([scales] if scales is not None else []),
             *output,
         ]
         return SimpleNamespace(

@@ -461,6 +461,32 @@ def _minimax_m3_index_score_topk(
     """
     from cann_ops_transformer.ops import msa_index_score
 
+    if (
+        return_values
+        and (index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache).dtype == torch.int8
+    ):
+        from cann_ops_transformer.ops import msa_index_score_v2
+
+        query, query_scale = _quantize_index_int8(idx_q)
+        columns, values, _ = msa_index_score_v2(
+            query,
+            _as_ascendc_index_kv_cache(index_kv_cache),
+            start_loc,
+            block_table=block_table,
+            query_scale=query_scale,
+            key_scale=index_kv_cache[1].transpose(1, 2),
+            atten_mask=causal_mask,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            layout_key="BBND",
+            sparse_mode=3 if causal_mask is not None else 0,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            return_choice=2,
+            topk=topk,
+        )
+        return columns, values
+
     index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
     if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
         idx_q = _to_fp8_e4m3(idx_q)
@@ -604,7 +630,7 @@ def minimax_m3_index_prefill(
 @torch.no_grad()
 def minimax_m3_index_decode_sharded(
     idx_q: torch.Tensor,
-    kv: torch.Tensor | tuple[torch.Tensor],
+    kv: torch.Tensor | tuple[torch.Tensor, ...],
     local_table: torch.Tensor,
     local_seq_lens: torch.Tensor,
     cu_seqlens_q: torch.Tensor,

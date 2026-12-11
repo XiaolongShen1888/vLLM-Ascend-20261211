@@ -813,6 +813,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 group = get_tp_group()
                 local_kv = kv[0] if isinstance(kv, (tuple, list)) else kv
                 prefill_kv = group.all_gather(local_kv.index_select(0, p.gather_page_ids), dim=0)
+                if local_kv.dtype == torch.int8:
+                    prefill_kv = (prefill_kv, group.all_gather(kv[1].index_select(0, p.gather_page_ids), dim=0))
                 first_head = group.rank_in_group * self.num_index_heads // group.world_size
                 prefill_iq = prefill_iq[:, first_head : first_head + self.num_kv_heads].contiguous()
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:

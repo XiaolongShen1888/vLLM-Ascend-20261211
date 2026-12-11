@@ -1449,8 +1449,9 @@ def test_a3_indexer_forward_receives_fused_select_counts() -> None:
     assert select_num_idx is expected_select_num_idx
 
 
+@pytest.mark.parametrize("int8", [False, True])
 @pytest.mark.parametrize(("tp", "rank"), [(1, 0), (2, 0), (2, 1), (4, 3)])
-def test_a5_indexer_forward_keeps_original_prefill_path(tp, rank) -> None:
+def test_a5_indexer_forward_keeps_original_prefill_path(tp, rank, int8) -> None:
     impl = object.__new__(AscendMiniMaxM3IndexerImpl)
     torch.nn.Module.__init__(impl)
     impl.num_index_heads = 4 if tp > 1 else 1
@@ -1492,9 +1493,15 @@ def test_a5_indexer_forward_keeps_original_prefill_path(tp, rank) -> None:
     expected = torch.zeros(impl.num_kv_heads, 1, 2, dtype=torch.int32)
     group = MagicMock(world_size=tp, rank_in_group=rank)
     group.all_gather.return_value = torch.zeros(2 * tp, 128, 4)
+    if int8:
+        impl.index_cache.kv_cache = (
+            torch.arange(4 * 128 * 4).view(4, 128, 4).to(torch.int8),
+            torch.arange(4 * 128, dtype=torch.float32).view(4, 128, 1),
+        )
+        group.all_gather.side_effect = lambda tensor, dim: torch.cat([tensor] * tp, dim)
 
     with (
-        patch.object(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", False),
+        patch.object(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", int8),
         patch.object(msa_m3_module, "get_tp_group", return_value=group),
         patch.object(
             msa_m3_module,
@@ -1505,8 +1512,8 @@ def test_a5_indexer_forward_keeps_original_prefill_path(tp, rank) -> None:
         ),
         patch.object(
             msa_m3_module,
-            "minimax_m3_index_score",
-            return_value=score,
+            "minimax_m3_index_prefill_ascendc" if int8 else "minimax_m3_index_score",
+            return_value=expected if int8 else score,
             create=True,
         ) as mock_score,
         patch.object(
@@ -1529,11 +1536,19 @@ def test_a5_indexer_forward_keeps_original_prefill_path(tp, rank) -> None:
     else:
         first_head = rank * impl.num_kv_heads
         assert torch.equal(score_args[0], iq.view(1, -1, 4)[:, first_head : first_head + impl.num_kv_heads])
-        assert score_args[1] is group.all_gather.return_value
+        if int8:
+            for actual_cache, source_cache in zip(score_args[1], impl.index_cache.kv_cache):
+                torch.testing.assert_close(actual_cache, torch.cat([source_cache[:2]] * tp), rtol=0, atol=0)
+        else:
+            assert score_args[1] is group.all_gather.return_value
     assert score_args[2] is prefill_metadata.block_table
     assert score_args[3] is prefill_metadata.cu_seqlens_q
     assert score_args[4] is prefill_metadata.seq_lens
     assert score_args[5] is prefill_metadata.context_lens
+    if int8:
+        assert score_args[6:] == (prefill_metadata.start_loc, metadata.causal_mask)
+        mock_topk.assert_not_called()
+        return
     assert score_args[6:] == (
         prefill_metadata.max_query_len,
         prefill_metadata.max_seq_len,
@@ -2213,16 +2228,30 @@ def test_index_score_uses_operator_sparse_count(fused_index_ops: MagicMock) -> N
     assert counts is sparse_count
 
 
-def test_index_score_requests_local_values(fused_index_ops: MagicMock) -> None:
+@pytest.mark.parametrize("int8", [False, True])
+def test_index_score_requests_local_values(fused_index_ops: MagicMock, monkeypatch, int8) -> None:
     indices = torch.zeros(2, 2, 16, dtype=torch.int32)
     values = torch.randn(indices.shape)
     counts = torch.full((2, 2), 16, dtype=torch.int32)
     fused_index_ops.return_value = (indices, values, counts)
-    actual, scores = _minimax_m3_index_score_topk(**_index_score_call_operands(), topk=16, return_values=True)
+    operands, score_op = _index_score_call_operands(), fused_index_ops
+    if int8:
+        key = operands["index_kv_cache"].to(torch.int8)
+        scales = torch.arange(key.shape[0] * 128, dtype=torch.float32).view(-1, 128, 1) + 1
+        operands["index_kv_cache"] = (key, scales)
+        quantized, query_scale = operands["idx_q"].to(torch.int8), torch.ones(2, 2)
+        monkeypatch.setattr(msa_m3_npu_module, "_quantize_index_int8", lambda _: (quantized, query_scale))
+        score_op = MagicMock(return_value=fused_index_ops.return_value)
+        monkeypatch.setattr(sys.modules["cann_ops_transformer.ops"], "msa_index_score_v2", score_op, raising=False)
+    actual, scores = _minimax_m3_index_score_topk(**operands, topk=16, return_values=True)
     assert actual is indices and scores is values
-    kwargs = fused_index_ops.call_args.kwargs
+    kwargs = score_op.call_args.kwargs
     assert kwargs["return_choice"] == 2 and kwargs["topk"] == 16
     assert kwargs["init_blocks"] == kwargs["local_blocks"] == 0
+    if int8:
+        fused_index_ops.assert_not_called()
+        assert score_op.call_args.args[0] is quantized and kwargs["query_scale"] is query_scale
+        torch.testing.assert_close(kwargs["key_scale"], scales.transpose(1, 2), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("mode", ["missing_scores", "type_error", "runtime_error"])
