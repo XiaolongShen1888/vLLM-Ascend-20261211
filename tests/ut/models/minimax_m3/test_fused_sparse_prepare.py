@@ -216,6 +216,7 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
     )
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
     layer.indexer = Mock(return_value="topk")
+    layer.indexer.impl = SimpleNamespace(use_mxfp4=False)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[torch.empty(2, 16, 128, dtype=index_dtype)])
     layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=use_union)
     slots = torch.arange(4)
