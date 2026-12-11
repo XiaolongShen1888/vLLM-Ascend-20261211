@@ -824,14 +824,14 @@ def _gqa_sparse_fwd_kernel(
             c = safe_blk * CACHE_BLOCK_SIZE
             page = tl.load(bt_row + safe_blk, mask=valid_blk, other=-1).to(tl.int64)
             valid_page = valid_blk & (page >= 0)
-            safe_page = tl.maximum(page, 0)
-            for tile_start in range(0, CACHE_BLOCK_SIZE, BLOCK_SIZE_K):
+            tile_end = tl.where(valid_page, tl.minimum(CACHE_BLOCK_SIZE, seq_len - c), 0)
+            for tile_start in range(0, tile_end, BLOCK_SIZE_K):
                 pos = c + tile_start + off_n
-                pos_mask = (pos < seq_len) & valid_page
+                pos_mask = pos < seq_len
                 cache_d = off_d // 2 if USE_A8C4 else off_d
                 k = tl.load(
                     k_cache_ptr
-                    + safe_page * stride_k_blk
+                    + page * stride_k_blk
                     + (off_n[None, :] + tile_start) * stride_k_pos
                     + pid_kh * stride_k_h
                     + cache_d[:, None] * stride_k_d,
@@ -843,7 +843,7 @@ def _gqa_sparse_fwd_kernel(
                 if USE_A8C4:
                     k_scale = tl.load(
                         k_scale_ptr
-                        + safe_page * stride_ks_blk
+                        + page * stride_ks_blk
                         + (off_n[None, :] + tile_start) * stride_ks_pos
                         + pid_kh * stride_ks_h
                         + (off_d[:, None] // 16),
@@ -866,7 +866,7 @@ def _gqa_sparse_fwd_kernel(
                 acc_o = acc_o * acc_scale[:, None]
                 v = tl.load(
                     v_cache_ptr
-                    + safe_page * stride_v_blk
+                    + page * stride_v_blk
                     + (off_n[:, None] + tile_start) * stride_v_pos
                     + pid_kh * stride_v_h
                     + cache_d[None, :] * stride_v_d,
@@ -878,7 +878,7 @@ def _gqa_sparse_fwd_kernel(
                 if USE_A8C4:
                     v_scale = tl.load(
                         v_scale_ptr
-                        + safe_page * stride_vs_blk
+                        + page * stride_vs_blk
                         + (off_n[:, None] + tile_start) * stride_vs_pos
                         + pid_kh * stride_vs_h
                         + (off_d[None, :] // 16),
